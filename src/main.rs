@@ -6,6 +6,7 @@
 
 mod core;
 mod icons;
+mod scribe_client;
 mod share;
 mod text_input;
 mod theme;

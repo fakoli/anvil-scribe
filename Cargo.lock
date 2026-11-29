@@ -71,6 +71,11 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "raw-window-handle",
+ "serde",
+ "serde_json",
+ "url",
+ "uuid",
+ "zed-reqwest",
 ]
 
 [[package]]
@@ -6955,6 +6960,7 @@ dependencies = [
  "base64",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",

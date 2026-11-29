@@ -6,6 +6,11 @@ description = "Anvil Scribe cross-platform desktop studio built with Rust and GP
 
 [dependencies]
 gpui = "0.2.2"
+reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"

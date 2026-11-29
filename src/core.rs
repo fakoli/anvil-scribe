@@ -548,6 +548,10 @@ impl MemoOutput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoRecord {
     pub id: String,
+    /// Server-assigned memo ID once synced with an Anvil Scribe v3 server (`None` while local/offline).
+    pub remote_id: Option<String>,
+    /// Last confirmed server transcript revision for optimistic concurrency (`PATCH /transcript`, `POST /process`).
+    pub remote_revision: u64,
     pub origin: MemoOrigin,
     pub training_policy: TrainingPolicy,
     pub created_at: u64,
@@ -570,6 +574,8 @@ impl MemoRecord {
     pub fn empty(id: impl Into<String>, now: u64, origin: MemoOrigin) -> Self {
         Self {
             id: id.into(),
+            remote_id: None,
+            remote_revision: 0,
             origin,
             training_policy: origin.training_policy(),
             created_at: now,
@@ -651,6 +657,7 @@ impl MemoRecord {
 pub enum RewriteBlocker {
     Pending,
     Recording,
+    UnresolvedOutcome,
     EmptyTranscript,
     TranscriptTooLarge,
     SteeringTooLarge,
@@ -662,6 +669,9 @@ impl RewriteBlocker {
         match self {
             Self::Pending => "Rewriting. You can keep editing.",
             Self::Recording => "Recording in progress. Stop or cancel to rewrite.",
+            Self::UnresolvedOutcome => {
+                "New rewrites on this memo are paused because an earlier remote outcome is unknown. Use Reconcile."
+            }
             Self::EmptyTranscript => "Type a transcript to rewrite.",
             Self::TranscriptTooLarge => {
                 "The transcript is over this route\u{2019}s size limit. Shorten it to rewrite."
@@ -676,9 +686,57 @@ impl RewriteBlocker {
     pub fn is_warning(self) -> bool {
         matches!(
             self,
-            Self::TranscriptTooLarge | Self::SteeringTooLarge | Self::MemoNotFound
+            Self::UnresolvedOutcome
+                | Self::TranscriptTooLarge
+                | Self::SteeringTooLarge
+                | Self::MemoNotFound
         )
     }
+}
+
+/// Live connection state to an optional remote Anvil Scribe v3 server.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum RemoteConnectionStatus {
+    #[default]
+    Offline,
+    Connecting {
+        server_url: String,
+    },
+    Connected {
+        server_url: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl RemoteConnectionStatus {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+
+    pub fn connected_url(&self) -> Option<&str> {
+        match self {
+            Self::Connected { server_url } => Some(server_url.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Remote `/process` job whose outcome became unknown due to timeout or dropped connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedJob {
+    pub memo_id: String,
+    pub remote_memo_id: String,
+    pub idempotency_key: String,
+    pub profile_id: String,
+    pub profile_label: String,
+    pub target_id: String,
+    pub target_label: String,
+    pub target_model: String,
+    pub steering: String,
+    pub source_revision: u64,
+    pub steering_revision: u64,
 }
 
 /// Live voice recording and streaming transcript preview state.
@@ -750,6 +808,14 @@ pub struct WorkspaceState {
     /// Optional preferred default model target IDs assigned to read-only built-in profiles.
     pub builtin_default_targets: HashMap<String, String>,
     pub settings: ScribeSettings,
+    /// Live remote connection state (strictly `Offline` at launch).
+    pub connection_status: RemoteConnectionStatus,
+    /// Server-published targets hydrated while connected.
+    pub remote_targets: Vec<ModelTarget>,
+    /// Server URL for which the user explicitly approved sending transcripts in this session.
+    pub remote_send_confirmed_url: Option<String>,
+    /// Per-memo unknown-outcome reconciliation gates (keyed by local memo ID).
+    pub unresolved_jobs: HashMap<String, UnresolvedJob>,
     /// Active model target selected in Compose (tracks profile default; overridable per run).
     pub compose_target_id: String,
     pub search_query: String,
@@ -774,6 +840,10 @@ impl WorkspaceState {
             custom_profiles: Vec::new(),
             builtin_default_targets: HashMap::new(),
             settings,
+            connection_status: RemoteConnectionStatus::Offline,
+            remote_targets: Vec::new(),
+            remote_send_confirmed_url: None,
+            unresolved_jobs: HashMap::new(),
             compose_target_id,
             search_query: String::new(),
             last_error: None,
@@ -805,9 +875,268 @@ impl WorkspaceState {
     }
 
     pub fn all_targets(&self) -> Vec<ModelTarget> {
-        let mut list = builtin_targets();
-        list.extend(self.settings.custom_targets.iter().cloned());
+        let mut list = if self.remote_targets.is_empty() {
+            builtin_targets()
+        } else {
+            self.remote_targets.clone()
+        };
+        for custom in &self.settings.custom_targets {
+            if !list.iter().any(|t| t.id == custom.id) {
+                list.push(custom.clone());
+            }
+        }
         list
+    }
+
+    pub fn is_remote_connected(&self) -> bool {
+        self.connection_status.is_connected()
+    }
+
+    pub fn connected_server_url(&self) -> Option<&str> {
+        self.connection_status.connected_url()
+    }
+
+    /// True when connected to a remote server and the user has not yet explicitly approved
+    /// sending transcripts to this server during the current session.
+    pub fn needs_first_send_confirmation(&self) -> bool {
+        let Some(url) = self.connected_server_url() else {
+            return false;
+        };
+        self.remote_send_confirmed_url.as_deref() != Some(url)
+    }
+
+    pub fn confirm_remote_send(&mut self) {
+        if let Some(url) = self.connected_server_url().map(str::to_string) {
+            self.remote_send_confirmed_url = Some(url);
+        }
+    }
+
+    pub fn set_connection_connecting(&mut self, server_url: String) {
+        self.connection_status = RemoteConnectionStatus::Connecting { server_url };
+        self.last_error = None;
+    }
+
+    pub fn set_connection_error(&mut self, message: String) {
+        self.connection_status = RemoteConnectionStatus::Error {
+            message: message.clone(),
+        };
+        self.last_error = Some(message);
+    }
+
+    pub fn disconnect_remote(&mut self) {
+        self.connection_status = RemoteConnectionStatus::Offline;
+        self.settings.connection_mode = ConnectionMode::Offline;
+        self.remote_targets.clear();
+        self.remote_send_confirmed_url = None;
+        self.pending_rewrite = None;
+        self.unresolved_jobs.clear();
+        self.last_error = None;
+        let active_prof = self.active_memo().selected_profile_id.clone();
+        self.compose_target_id = self.effective_target_for_profile(&active_prof).id;
+    }
+
+    /// Hydrates targets, profiles, and memos fetched from a connected Anvil Scribe v3 server.
+    pub fn apply_remote_sync(
+        &mut self,
+        server_url: String,
+        targets: Vec<ModelTarget>,
+        profiles: Vec<ScribeProfile>,
+        memos: Vec<MemoRecord>,
+        now: u64,
+    ) {
+        let prev_url = self
+            .connection_status
+            .connected_url()
+            .map(str::to_string)
+            .or_else(|| {
+                if self.settings.server_url.is_empty() {
+                    None
+                } else {
+                    Some(self.settings.server_url.clone())
+                }
+            });
+        let switched_server = prev_url.as_deref() != Some(server_url.as_str());
+        if switched_server {
+            self.remote_send_confirmed_url = None;
+            self.unresolved_jobs.clear();
+            self.pending_rewrite = None;
+        }
+        self.settings.connection_mode = ConnectionMode::Scribe;
+        self.settings.server_url = server_url.clone();
+        self.connection_status = RemoteConnectionStatus::Connected { server_url };
+        self.last_error = None;
+
+        if !targets.is_empty() {
+            self.remote_targets = targets;
+            if self.find_target(&self.settings.default_target_id).is_none() {
+                if let Some(first) = self.remote_targets.first() {
+                    self.settings.default_target_id = first.id.clone();
+                }
+            }
+        }
+
+        if !profiles.is_empty() {
+            let mut next_custom = Vec::new();
+            for p in profiles {
+                if is_builtin_profile_id(&p.id) {
+                    if let Some(tid) = p.default_target {
+                        self.builtin_default_targets.insert(p.id, tid);
+                    } else {
+                        self.builtin_default_targets.remove(&p.id);
+                    }
+                } else {
+                    next_custom.push(ScribeProfile {
+                        builtin: false,
+                        ..p
+                    });
+                }
+            }
+            self.custom_profiles = next_custom;
+        }
+
+        // Preserve any local unsynced non-blank memos alongside hydrated server memos.
+        let mut merged: Vec<MemoRecord> = self
+            .memos
+            .iter()
+            .filter(|m| m.remote_id.is_none() && !m.is_blank())
+            .cloned()
+            .collect();
+        for mut rm in memos {
+            // Enforce fail-closed Glasses provenance regardless of server fields.
+            if rm.origin == MemoOrigin::Glasses
+                || rm.training_policy == TrainingPolicy::ExcludedDeviceTerms
+            {
+                rm.training_policy = TrainingPolicy::ExcludedDeviceTerms;
+            }
+            if !merged.iter().any(|existing| existing.id == rm.id) {
+                merged.push(rm);
+            }
+        }
+        if merged.is_empty() {
+            let id = self.alloc_id("memo");
+            merged.push(MemoRecord::empty(id, now, MemoOrigin::DesktopTyped));
+        }
+        merged.truncate(MAX_SESSION_MEMOS);
+        self.memos = merged;
+        if !self.memos.iter().any(|m| m.id == self.active_memo_id) {
+            self.active_memo_id = self.memos[0].id.clone();
+        }
+        let active_prof = self.active_memo().selected_profile_id.clone();
+        self.compose_target_id = self.effective_target_for_profile(&active_prof).id;
+    }
+
+    pub fn apply_remote_memo_sync(
+        &mut self,
+        local_memo_id: &str,
+        remote_id: String,
+        remote_revision: u64,
+    ) {
+        if let Some(memo) = self.memos.iter_mut().find(|m| m.id == local_memo_id) {
+            memo.remote_id = Some(remote_id);
+            memo.remote_revision = remote_revision;
+        }
+    }
+
+    pub fn mark_job_unresolved(&mut self, expected_job_id: Option<&str>, job: UnresolvedJob) {
+        if let Some(expected) = expected_job_id {
+            if self
+                .pending_rewrite
+                .as_ref()
+                .is_some_and(|p| p.job_id == expected)
+            {
+                self.pending_rewrite = None;
+            }
+        }
+        let memo_id = job.memo_id.clone();
+        self.unresolved_jobs.insert(memo_id, job);
+        self.status_notice = Some((
+            StatusTone::Warning,
+            "Outcome unknown: connection dropped or timed out mid-rewrite. Use Reconcile."
+                .to_string(),
+        ));
+    }
+
+    pub fn clear_unresolved_job(&mut self, memo_id: &str) -> Option<UnresolvedJob> {
+        self.unresolved_jobs.remove(memo_id)
+    }
+
+    pub fn unresolved_job_for(&self, memo_id: &str) -> Option<&UnresolvedJob> {
+        self.unresolved_jobs.get(memo_id)
+    }
+
+    pub fn fail_pending_rewrite(&mut self, job_id: &str, tone: StatusTone, message: String) -> bool {
+        if !self
+            .pending_rewrite
+            .as_ref()
+            .is_some_and(|p| p.job_id == job_id)
+        {
+            return false;
+        }
+        self.pending_rewrite = None;
+        self.status_notice = Some((tone, message));
+        true
+    }
+
+    /// Commits a server-verified output onto the target memo and clears matching pending/unresolved gates.
+    pub fn record_remote_output(
+        &mut self,
+        expected_job_id: Option<&str>,
+        memo_id: &str,
+        output: MemoOutput,
+        remote_memo_id: Option<String>,
+        remote_revision: Option<u64>,
+        now: u64,
+    ) {
+        if let Some(expected) = expected_job_id {
+            if self
+                .pending_rewrite
+                .as_ref()
+                .is_some_and(|p| p.job_id == expected)
+            {
+                self.pending_rewrite = None;
+            }
+        }
+        self.unresolved_jobs.remove(memo_id);
+        if let Some(memo) = self.memos.iter_mut().find(|m| m.id == memo_id) {
+            if let Some(rid) = remote_memo_id {
+                memo.remote_id = Some(rid);
+            }
+            if let Some(rev) = remote_revision {
+                memo.remote_revision = rev;
+            }
+            if !memo.outputs.iter().any(|existing| existing.id == output.id) {
+                memo.outputs.push(output.clone());
+            }
+            memo.active_output_id = Some(output.id);
+            memo.updated_at = now;
+        }
+        self.status_notice = None;
+    }
+
+    /// Adopts the server-assigned ID for a newly created custom profile so subsequent
+    /// edits, target updates, and deletes reference the exact remote profile ID.
+    pub fn rekey_custom_profile(&mut self, local_id: &str, remote_id: String) {
+        let trimmed = remote_id.trim();
+        if trimmed.is_empty()
+            || trimmed == local_id
+            || is_builtin_profile_id(trimmed)
+            || trimmed == FREEFORM_PROFILE_ID
+        {
+            return;
+        }
+        if self.custom_profiles.iter().any(|p| p.id == trimmed) {
+            return;
+        }
+        if let Some(profile) = self.custom_profiles.iter_mut().find(|p| p.id == local_id) {
+            profile.id = trimmed.to_string();
+        } else {
+            return;
+        }
+        for memo in &mut self.memos {
+            if memo.selected_profile_id == local_id {
+                memo.selected_profile_id = trimmed.to_string();
+            }
+        }
     }
 
     pub fn find_profile(&self, profile_id: &str) -> Option<ScribeProfile> {
@@ -928,6 +1257,9 @@ impl WorkspaceState {
         }
         if self.is_recording() {
             return Some(RewriteBlocker::Recording);
+        }
+        if self.unresolved_jobs.contains_key(&memo.id) {
+            return Some(RewriteBlocker::UnresolvedOutcome);
         }
         if memo.transcript.trim().is_empty() {
             return Some(RewriteBlocker::EmptyTranscript);
@@ -1191,6 +1523,8 @@ impl WorkspaceState {
         let raw = raw_transcript.into();
         let memo = MemoRecord {
             id,
+            remote_id: None,
+            remote_revision: 0,
             origin,
             training_policy: origin.training_policy(),
             created_at,
@@ -1784,6 +2118,7 @@ impl WorkspaceState {
     // -----------------------------------------------------------------------
     // Settings & model targets
 
+    #[allow(dead_code)]
     pub fn update_connection(&mut self, mode: ConnectionMode, server_url: &str) -> Result<(), String> {
         let trimmed = server_url.trim();
         if !trimmed.is_empty() && !is_valid_http_url(trimmed) {
@@ -2437,5 +2772,217 @@ mod tests {
             ws.active_memo().training_policy,
             TrainingPolicy::ExcludedDeviceTerms
         );
+    }
+
+    #[test]
+    fn remote_sync_first_send_gate_and_unresolved_reconciliation_gate() {
+        let mut ws = WorkspaceState::new(100);
+        assert!(!ws.is_remote_connected());
+        assert!(!ws.needs_first_send_confirmation());
+
+        // Hydrate from remote Scribe server
+        let remote_memo = MemoRecord {
+            id: "srv-g1".into(),
+            remote_id: Some("srv-g1".into()),
+            remote_revision: 3,
+            origin: MemoOrigin::Glasses,
+            training_policy: TrainingPolicy::NonTrainingDefault, // deliberately weak to test fail-closed!
+            created_at: 500,
+            updated_at: 500,
+            raw_transcript: "Glasses memo".into(),
+            transcript: "Glasses memo".into(),
+            steering: String::new(),
+            selected_profile_id: FREEFORM_PROFILE_ID.into(),
+            source_revision: 3,
+            steering_revision: 0,
+            outputs: Vec::new(),
+            active_output_id: None,
+        };
+        let mut email_prof = builtin_profiles().into_iter().find(|p| p.id == "email").unwrap();
+        email_prof.default_target = Some("primary".into());
+
+        ws.apply_remote_sync(
+            "http://127.0.0.1:8787".into(),
+            builtin_targets(),
+            vec![email_prof],
+            vec![remote_memo],
+            600,
+        );
+
+        assert!(ws.is_remote_connected());
+        assert!(ws.needs_first_send_confirmation());
+        assert_eq!(
+            ws.effective_target_for_profile("email").model,
+            "llm.primary"
+        );
+        // Fail-closed Glasses provenance enforced on sync
+        let synced = ws.memos.iter().find(|m| m.id == "srv-g1").unwrap();
+        assert_eq!(synced.training_policy, TrainingPolicy::ExcludedDeviceTerms);
+        assert!(synced.is_training_excluded());
+
+        // Confirming send clears first-send gate for this server URL
+        ws.confirm_remote_send();
+        assert!(!ws.needs_first_send_confirmation());
+
+        // Unknown-outcome gate blocks rewrites on that memo until reconciled
+        ws.select_memo("srv-g1");
+        ws.mark_job_unresolved(
+            None,
+            UnresolvedJob {
+                memo_id: "srv-g1".into(),
+                remote_memo_id: "srv-g1".into(),
+                idempotency_key: "idem-1".into(),
+                profile_id: "email".into(),
+                profile_label: "Email".into(),
+                target_id: "primary".into(),
+                target_label: "Primary".into(),
+                target_model: "llm.primary".into(),
+                steering: String::new(),
+                source_revision: 3,
+                steering_revision: 0,
+            },
+        );
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::UnresolvedOutcome));
+
+        // Recording reconciled output clears gate
+        ws.record_remote_output(
+            None,
+            "srv-g1",
+            MemoOutput {
+                id: "out-99".into(),
+                job_id: "job-99".into(),
+                draft_handle: "remote-out-99".into(),
+                profile_id: "email".into(),
+                profile_label: "Email".into(),
+                target_id: "primary".into(),
+                target_label: "Primary".into(),
+                target_model: "llm.primary".into(),
+                steering: String::new(),
+                mode: RouteMode::Base,
+                identity: "llm.primary".into(),
+                text: "Subject: Update\n\nHi,\n\nGlasses memo.\n\nBest,".into(),
+                source_revision: 3,
+                steering_revision: 0,
+                created_at: 610,
+            },
+            Some("srv-g1".into()),
+            Some(3),
+            610,
+        );
+        assert_eq!(ws.rewrite_blocker(), None);
+        assert_eq!(ws.active_memo().outputs.len(), 1);
+
+        // Switching servers clears unresolved_jobs and pending_rewrite
+        ws.mark_job_unresolved(
+            None,
+            UnresolvedJob {
+                memo_id: "srv-g1".into(),
+                remote_memo_id: "srv-g1".into(),
+                idempotency_key: "idem-server-a".into(),
+                profile_id: "email".into(),
+                profile_label: "Email".into(),
+                target_id: "primary".into(),
+                target_label: "Primary".into(),
+                target_model: "llm.primary".into(),
+                steering: String::new(),
+                source_revision: 3,
+                steering_revision: 0,
+            },
+        );
+        assert!(!ws.unresolved_jobs.is_empty());
+        ws.apply_remote_sync(
+            "https://other.example.test".into(),
+            builtin_targets(),
+            Vec::new(),
+            Vec::new(),
+            700,
+        );
+        assert!(ws.unresolved_jobs.is_empty());
+        assert!(ws.pending_rewrite.is_none());
+        assert!(ws.needs_first_send_confirmation());
+
+        // Disconnect clears pending_rewrite and resets cleanly to offline
+        ws.update_transcript("Temp text".into(), 701);
+        let _ = ws.begin_rewrite().unwrap();
+        assert!(ws.pending_rewrite.is_some());
+        ws.disconnect_remote();
+        assert!(!ws.is_remote_connected());
+        assert!(ws.pending_rewrite.is_none());
+        assert_eq!(ws.settings.connection_mode, ConnectionMode::Offline);
+        assert!(ws.remote_send_confirmed_url.is_none());
+    }
+
+    #[test]
+    fn locally_edited_memo_remote_output_is_fresh_and_rekey_custom_profile_updates_selection() {
+        let mut ws = WorkspaceState::new(100);
+        // Edit locally 4 times before first remote rewrite -> source_revision = 4
+        ws.update_transcript("v1".into(), 101);
+        ws.update_transcript("v2".into(), 102);
+        ws.update_transcript("v3".into(), 103);
+        ws.update_transcript("v4 final".into(), 104);
+        assert_eq!(ws.active_memo().source_revision, 4);
+
+        let local_id = ws.active_memo_id.clone();
+        let pending = ws.begin_rewrite().unwrap();
+        assert_eq!(pending.source_revision, 4);
+
+        // Stale/wrong job_id cannot clear pending_rewrite
+        assert!(!ws.fail_pending_rewrite("wrong-job", StatusTone::Warning, "nope".into()));
+        assert!(ws.pending_rewrite.is_some());
+
+        // Remote output stamped with local pending.source_revision is NOT falsely stale!
+        let out = crate::scribe_client::RemoteOutput {
+            id: "out-remote-1".into(),
+            job_id: "srv-job-1".into(),
+            profile_id: FREEFORM_PROFILE_ID.into(),
+            profile_label: "Freeform".into(),
+            target_id: "voice".into(),
+            target_label: "Voice LLM".into(),
+            target_model: "llm.voice".into(),
+            model: "llm.voice".into(),
+            mode: "base".into(),
+            steering: String::new(),
+            text: "v4 final polished".into(),
+            source_revision: 1, // server starts at revision 1!
+            steering_revision: 0,
+            created_at: 105,
+        }
+        .into_memo_output(
+            &pending.profile_id,
+            &pending.profile_label,
+            &pending.target_id,
+            &pending.target_label,
+            &pending.target_model,
+            pending.source_revision,
+            pending.steering_revision,
+            true,
+        );
+
+        ws.record_remote_output(
+            Some(&pending.job_id),
+            &local_id,
+            out.clone(),
+            Some("srv-m1".into()),
+            Some(1),
+            106,
+        );
+        assert!(ws.pending_rewrite.is_none());
+        assert!(!ws.active_memo().output_is_stale(&out));
+
+        // Rekeying custom profile adopts server-assigned ID across catalog & active memo
+        let created = ws
+            .create_custom_profile(ProfileInput {
+                id: None,
+                label: "Team Sync".into(),
+                description: "Notes".into(),
+                prompt: "Summarize".into(),
+                default_target: None,
+            })
+            .unwrap();
+        ws.select_profile(&created.id, 107);
+        ws.rekey_custom_profile(&created.id, "srv-prof-42".into());
+        assert!(ws.find_profile(&created.id).is_none());
+        assert!(ws.find_profile("srv-prof-42").is_some());
+        assert_eq!(ws.active_memo().selected_profile_id, "srv-prof-42");
     }
 }

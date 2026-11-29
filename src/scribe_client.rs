@@ -1,0 +1,1371 @@
+//! Bounded, secure HTTP client for the Anvil Scribe v3 API.
+//!
+//! Security and safety invariants:
+//! - Strictly opt-in: never constructs a socket unless the user explicitly connects.
+//! - URL scheme guard: allows `https://` or loopback `http://127.0.0.1`, `http://localhost`,
+//!   `http://[::1]` only. Refuses non-loopback plaintext `http://`, embedded credentials,
+//!   query strings, and fragments on the base URL.
+//! - Explicit connect (5s) and read timeouts (10s standard, 60s `/process`), hard 2 MiB
+//!   response body cap, and automatic redirects disabled.
+//! - Content-free error taxonomy ([`ScribeError`]): never reflects raw server error bodies,
+//!   headers, or transcript text into logs or UI messages.
+
+use std::fmt;
+use std::io::Read;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use url::{Host, Url};
+
+use crate::core::{
+    FREEFORM_PROFILE_ID, MemoOrigin, MemoOutput, MemoRecord, ModelProvider, ModelTarget, RouteMode,
+    ScribeProfile, TrainingPolicy,
+};
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const STANDARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const PROCESS_READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Content-free error taxonomy for Anvil Scribe v3 HTTP operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScribeError {
+    InvalidUrl(&'static str),
+    Unavailable,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Conflict,
+    BadRequest,
+    TimedOut,
+    UnknownOutcome,
+    InvalidResponse,
+}
+
+impl ScribeError {
+    /// Safe, user-facing description that never leaks raw server bodies or user content.
+    pub fn user_message(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl(msg) => msg,
+            Self::Unavailable => {
+                "Anvil Scribe server is unavailable. Check the URL and server status."
+            }
+            Self::Unauthorized => {
+                "Anvil Scribe server rejected authentication. Check server access settings."
+            }
+            Self::Forbidden => "This operation is forbidden by the Anvil Scribe server.",
+            Self::NotFound => "The requested resource was not found on the Anvil Scribe server.",
+            Self::Conflict => {
+                "The memo changed on the server. Sync again before sending another edit."
+            }
+            Self::BadRequest => "The Anvil Scribe server rejected this request as invalid.",
+            Self::TimedOut => "The request to the Anvil Scribe server timed out. Try again.",
+            Self::UnknownOutcome => {
+                "Outcome unknown: the connection dropped or timed out mid-rewrite. Use Reconcile before retrying."
+            }
+            Self::InvalidResponse => {
+                "The Anvil Scribe server returned a malformed or oversized response."
+            }
+        }
+    }
+}
+
+impl fmt::Display for ScribeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.user_message())
+    }
+}
+
+impl std::error::Error for ScribeError {}
+
+/// Validates an Anvil Scribe server base URL.
+///
+/// Allows `https://` for any valid host, or plaintext `http://` strictly for loopback
+/// (`127.0.0.1`, `localhost`, `[::1]`). Rejects embedded credentials, query strings,
+/// and fragments.
+pub fn validate_server_url(raw: &str) -> Result<Url, ScribeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ScribeError::InvalidUrl(
+            "Enter an https:// or loopback http:// Anvil Scribe server URL.",
+        ));
+    }
+
+    let mut parsed = Url::parse(trimmed).map_err(|_| {
+        ScribeError::InvalidUrl("Enter a valid https:// or loopback http:// server URL.")
+    })?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ScribeError::InvalidUrl(
+            "Server URLs must not contain embedded credentials.",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ScribeError::InvalidUrl(
+            "Server URLs must not contain query strings or fragments.",
+        ));
+    }
+
+    let host = parsed.host().ok_or(ScribeError::InvalidUrl(
+        "Server URL must include a hostname.",
+    ))?;
+
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            if !is_loopback_host(&host) {
+                return Err(ScribeError::InvalidUrl(
+                    "Plaintext http:// is allowed only for loopback (127.0.0.1, localhost, [::1]). Use https:// for remote servers.",
+                ));
+            }
+        }
+        _ => {
+            return Err(ScribeError::InvalidUrl(
+                "Only https:// or loopback http:// server URLs are supported.",
+            ));
+        }
+    }
+
+    // Normalize trailing slash on path while preserving any explicit base path prefix.
+    let clean_path = parsed.path().trim_end_matches('/').to_string();
+    parsed.set_path(&clean_path);
+    Ok(parsed)
+}
+
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => IpAddr::V6(*ip).is_loopback(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote Anvil Scribe v3 wire DTOs
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RemoteTarget {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub detail: String,
+    pub model: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub credential_ref: String,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+impl RemoteTarget {
+    pub fn into_model_target(self) -> ModelTarget {
+        let provider = if self.provider == "custom" && !self.builtin {
+            ModelProvider::Custom
+        } else {
+            ModelProvider::AnvilServing
+        };
+        ModelTarget {
+            id: self.id,
+            label: self.label,
+            detail: if self.detail.is_empty() {
+                "Anvil Serving model target".to_string()
+            } else {
+                self.detail
+            },
+            model: self.model,
+            provider,
+            endpoint_url: self.endpoint_url,
+            credential_ref: self.credential_ref,
+            builtin: self.builtin,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RemoteProfile {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub default_target: Option<String>,
+}
+
+impl RemoteProfile {
+    pub fn into_scribe_profile(self) -> ScribeProfile {
+        ScribeProfile {
+            id: self.id,
+            label: self.label,
+            description: self.description,
+            prompt: self.prompt,
+            builtin: self.builtin,
+            default_target: self.default_target.filter(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RemoteOutput {
+    pub id: String,
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub profile_label: String,
+    #[serde(default)]
+    pub target_id: String,
+    #[serde(default)]
+    pub target_label: String,
+    #[serde(default)]
+    pub target_model: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub steering: String,
+    pub text: String,
+    #[serde(default)]
+    pub source_revision: u64,
+    #[serde(default)]
+    pub steering_revision: u64,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+impl RemoteOutput {
+    /// Converts a server output into a local [`MemoOutput`].
+    ///
+    /// When `use_local_revisions` is `true` (e.g. fresh output returned from `POST /process`
+    /// or recovered via `reconcile_job`), stamps `source_revision` and `steering_revision`
+    /// with the caller's local revisions so a memo edited locally before its first remote
+    /// rewrite is not falsely flagged as `"Edited since run"`.
+    pub fn into_memo_output(
+        self,
+        fallback_profile_id: &str,
+        fallback_profile_label: &str,
+        fallback_target_id: &str,
+        fallback_target_label: &str,
+        fallback_target_model: &str,
+        local_source_rev: u64,
+        local_steering_rev: u64,
+        use_local_revisions: bool,
+    ) -> MemoOutput {
+        let mode = parse_route_mode(&self.mode);
+        let target_model = if !self.target_model.is_empty() {
+            self.target_model
+        } else if !self.model.is_empty() {
+            self.model.clone()
+        } else {
+            fallback_target_model.to_string()
+        };
+        let identity = if !self.model.is_empty() {
+            self.model
+        } else {
+            target_model.clone()
+        };
+        let profile_id = if self.profile_id.is_empty() {
+            fallback_profile_id.to_string()
+        } else {
+            self.profile_id
+        };
+        let profile_label = if self.profile_label.is_empty() {
+            fallback_profile_label.to_string()
+        } else {
+            self.profile_label
+        };
+        let target_id = if self.target_id.is_empty() {
+            fallback_target_id.to_string()
+        } else {
+            self.target_id
+        };
+        let target_label = if self.target_label.is_empty() {
+            fallback_target_label.to_string()
+        } else {
+            self.target_label
+        };
+
+        let source_revision = if use_local_revisions || self.source_revision == 0 {
+            local_source_rev
+        } else {
+            self.source_revision
+        };
+        let steering_revision = if use_local_revisions {
+            local_steering_rev
+        } else {
+            self.steering_revision
+        };
+
+        MemoOutput {
+            draft_handle: format!("remote-{}", self.id),
+            job_id: if self.job_id.is_empty() {
+                self.id.clone()
+            } else {
+                self.job_id
+            },
+            id: self.id,
+            profile_id,
+            profile_label,
+            target_id,
+            target_label,
+            target_model,
+            steering: self.steering,
+            mode,
+            identity,
+            text: self.text,
+            source_revision,
+            steering_revision,
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RemoteMemo {
+    pub id: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub training_policy: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub raw_transcript: String,
+    #[serde(default)]
+    pub transcript: String,
+    #[serde(default)]
+    pub steering: String,
+    #[serde(default)]
+    pub selected_profile_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub outputs: Vec<RemoteOutput>,
+}
+
+impl RemoteMemo {
+    pub fn into_memo_record(self) -> MemoRecord {
+        let origin = parse_memo_origin(&self.origin);
+        // Fail-closed: Glasses origin OR server-reported excluded_device_terms always enforces exclusion.
+        let training_policy = if origin == MemoOrigin::Glasses
+            || self.training_policy == "excluded_device_terms"
+        {
+            TrainingPolicy::ExcludedDeviceTerms
+        } else {
+            origin.training_policy()
+        };
+        let raw_transcript = if self.raw_transcript.is_empty() {
+            self.transcript.clone()
+        } else {
+            self.raw_transcript
+        };
+        let selected_profile_id = if self.selected_profile_id.is_empty() {
+            FREEFORM_PROFILE_ID.to_string()
+        } else {
+            self.selected_profile_id
+        };
+        let rev = self.revision.max(1);
+        let outputs: Vec<MemoOutput> = self
+            .outputs
+            .into_iter()
+            .map(|o| {
+                o.into_memo_output(
+                    &selected_profile_id,
+                    "Rewrite",
+                    "voice",
+                    "Voice LLM",
+                    "llm.voice",
+                    rev,
+                    0,
+                    false,
+                )
+            })
+            .collect();
+        let active_output_id = outputs.last().map(|o| o.id.clone());
+
+        MemoRecord {
+            id: self.id.clone(),
+            remote_id: Some(self.id),
+            remote_revision: rev,
+            origin,
+            training_policy,
+            created_at: self.created_at,
+            updated_at: if self.updated_at > 0 {
+                self.updated_at
+            } else {
+                self.created_at
+            },
+            raw_transcript,
+            transcript: self.transcript,
+            steering: self.steering,
+            selected_profile_id,
+            source_revision: rev,
+            steering_revision: 0,
+            outputs,
+            active_output_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RemoteMemoPage {
+    #[serde(default)]
+    pub memos: Vec<RemoteMemo>,
+    #[serde(default)]
+    pub next_before: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Reconciliation outcome returned by `GET /v1/memos/{id}/jobs/{idempotencyKey}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteJobStatus {
+    Pending,
+    Succeeded {
+        output_id: String,
+        output: Option<RemoteOutput>,
+    },
+    Failed {
+        status: String,
+    },
+    NotFound,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TargetsEnvelope {
+    Wrapped { targets: Vec<RemoteTarget> },
+    List(Vec<RemoteTarget>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProfilesEnvelope {
+    Wrapped { profiles: Vec<RemoteProfile> },
+    List(Vec<RemoteProfile>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MemosEnvelope {
+    Page(RemoteMemoPage),
+    List(Vec<RemoteMemo>),
+}
+
+#[derive(Deserialize)]
+struct JobStatusDto {
+    status: String,
+    #[serde(default)]
+    output_id: Option<String>,
+    #[serde(default)]
+    output: Option<RemoteOutput>,
+    #[serde(default)]
+    error_status: Option<String>,
+}
+
+fn parse_memo_origin(raw: &str) -> MemoOrigin {
+    match raw {
+        "desktop_mic" => MemoOrigin::DesktopMic,
+        "desktop_import" => MemoOrigin::DesktopImport,
+        "glasses" => MemoOrigin::Glasses,
+        _ => MemoOrigin::DesktopTyped,
+    }
+}
+
+fn parse_route_mode(raw: &str) -> RouteMode {
+    match raw {
+        "fixture" => RouteMode::Fixture,
+        "personalized" => RouteMode::Personalized,
+        _ => RouteMode::Base,
+    }
+}
+
+pub fn origin_wire_str(origin: MemoOrigin) -> &'static str {
+    match origin {
+        MemoOrigin::DesktopTyped => "desktop_typed",
+        MemoOrigin::DesktopMic => "desktop_mic",
+        MemoOrigin::DesktopImport => "desktop_import",
+        MemoOrigin::Glasses => "glasses",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ScribeClient
+
+/// Bounded, blocking Anvil Scribe v3 HTTP client intended to run on a background thread.
+#[derive(Clone)]
+pub struct ScribeClient {
+    base_url: Url,
+    auth_bearer: Option<String>,
+    standard_client: Client,
+    process_client: Client,
+}
+
+impl fmt::Debug for ScribeClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScribeClient")
+            .field("base_url", &self.base_url.as_str())
+            .field("has_auth", &self.auth_bearer.is_some())
+            .finish()
+    }
+}
+
+impl ScribeClient {
+    pub fn new(base_url: &str, auth_bearer: Option<String>) -> Result<Self, ScribeError> {
+        Self::with_timeouts(
+            base_url,
+            auth_bearer,
+            CONNECT_TIMEOUT,
+            STANDARD_READ_TIMEOUT,
+            PROCESS_READ_TIMEOUT,
+        )
+    }
+
+    pub fn with_timeouts(
+        base_url: &str,
+        auth_bearer: Option<String>,
+        connect_timeout: Duration,
+        standard_timeout: Duration,
+        process_timeout: Duration,
+    ) -> Result<Self, ScribeError> {
+        let parsed = validate_server_url(base_url)?;
+        let is_loopback = parsed.host().is_some_and(|h| is_loopback_host(&h));
+
+        let build = |read_timeout: Duration| -> Result<Client, ScribeError> {
+            let mut builder = Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(connect_timeout)
+                .timeout(read_timeout);
+            if is_loopback {
+                builder = builder.no_proxy();
+            }
+            builder.build().map_err(|_| ScribeError::Unavailable)
+        };
+
+        Ok(Self {
+            base_url: parsed,
+            auth_bearer: auth_bearer.filter(|s| !s.trim().is_empty()),
+            standard_client: build(standard_timeout)?,
+            process_client: build(process_timeout)?,
+        })
+    }
+
+    pub fn base_url_str(&self) -> &str {
+        self.base_url.as_str()
+    }
+
+    fn endpoint(&self, segments: &[&str]) -> Result<Url, ScribeError> {
+        for &seg in segments {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.contains('/')
+                || seg.contains('\\')
+            {
+                return Err(ScribeError::BadRequest);
+            }
+        }
+        let mut url = self.base_url.clone();
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| ScribeError::InvalidUrl("Invalid server base URL."))?;
+            for seg in segments {
+                path.push(seg);
+            }
+        }
+        Ok(url)
+    }
+
+    fn attach_auth(&self, mut req: RequestBuilder) -> RequestBuilder {
+        if let Some(ref token) = self.auth_bearer {
+            if let Ok(mut val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                val.set_sensitive(true);
+                req = req.header(AUTHORIZATION, val);
+            }
+        }
+        req
+    }
+
+    fn read_bounded_body(response: Response, is_process: bool) -> Result<Vec<u8>, ScribeError> {
+        let mut buf = Vec::new();
+        let mut limited = response.take((MAX_RESPONSE_BYTES + 1) as u64);
+        limited.read_to_end(&mut buf).map_err(|_| {
+            if is_process {
+                ScribeError::UnknownOutcome
+            } else {
+                ScribeError::Unavailable
+            }
+        })?;
+        if buf.len() > MAX_RESPONSE_BYTES {
+            return Err(if is_process {
+                ScribeError::UnknownOutcome
+            } else {
+                ScribeError::InvalidResponse
+            });
+        }
+        Ok(buf)
+    }
+
+    fn map_transport_err(err: reqwest::Error, is_process: bool) -> ScribeError {
+        if err.is_connect() {
+            return ScribeError::Unavailable;
+        }
+        if err.is_timeout() {
+            return if is_process {
+                ScribeError::UnknownOutcome
+            } else {
+                ScribeError::TimedOut
+            };
+        }
+        if is_process {
+            ScribeError::UnknownOutcome
+        } else {
+            ScribeError::Unavailable
+        }
+    }
+
+    fn map_status(status: StatusCode, is_process: bool) -> Result<(), ScribeError> {
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(match status {
+            StatusCode::UNAUTHORIZED => ScribeError::Unauthorized,
+            StatusCode::FORBIDDEN => ScribeError::Forbidden,
+            StatusCode::NOT_FOUND => ScribeError::NotFound,
+            StatusCode::CONFLICT => ScribeError::Conflict,
+            StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNPROCESSABLE_ENTITY => ScribeError::BadRequest,
+            StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => {
+                if is_process {
+                    ScribeError::UnknownOutcome
+                } else {
+                    ScribeError::TimedOut
+                }
+            }
+            s if s.is_redirection() => ScribeError::InvalidResponse,
+            _ => {
+                if is_process && status.is_server_error() {
+                    ScribeError::UnknownOutcome
+                } else {
+                    ScribeError::Unavailable
+                }
+            }
+        })
+    }
+
+    fn send_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        req: RequestBuilder,
+        is_process: bool,
+    ) -> Result<T, ScribeError> {
+        let resp = self
+            .attach_auth(req)
+            .send()
+            .map_err(|e| Self::map_transport_err(e, is_process))?;
+        Self::map_status(resp.status(), is_process)?;
+        let bytes = Self::read_bounded_body(resp, is_process)?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            if is_process {
+                ScribeError::UnknownOutcome
+            } else {
+                ScribeError::InvalidResponse
+            }
+        })
+    }
+
+    fn send_empty(&self, req: RequestBuilder) -> Result<(), ScribeError> {
+        let resp = self
+            .attach_auth(req)
+            .send()
+            .map_err(|e| Self::map_transport_err(e, false))?;
+        Self::map_status(resp.status(), false)?;
+        let _ = Self::read_bounded_body(resp, false)?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Endpoints
+
+    /// `GET /healthz`
+    pub fn healthz(&self) -> Result<(), ScribeError> {
+        let url = self.endpoint(&["healthz"])?;
+        self.send_empty(self.standard_client.get(url))
+    }
+
+    /// `GET /v1/memos/targets`
+    pub fn list_targets(&self) -> Result<Vec<RemoteTarget>, ScribeError> {
+        let url = self.endpoint(&["v1", "memos", "targets"])?;
+        let env: TargetsEnvelope = self.send_json(self.standard_client.get(url), false)?;
+        Ok(match env {
+            TargetsEnvelope::Wrapped { targets } => targets,
+            TargetsEnvelope::List(targets) => targets,
+        })
+    }
+
+    /// `GET /v1/memos/profiles`
+    pub fn list_profiles(&self) -> Result<Vec<RemoteProfile>, ScribeError> {
+        let url = self.endpoint(&["v1", "memos", "profiles"])?;
+        let env: ProfilesEnvelope = self.send_json(self.standard_client.get(url), false)?;
+        Ok(match env {
+            ProfilesEnvelope::Wrapped { profiles } => profiles,
+            ProfilesEnvelope::List(profiles) => profiles,
+        })
+    }
+
+    /// `POST /v1/memos/profiles`
+    pub fn create_profile(
+        &self,
+        label: &str,
+        description: &str,
+        prompt: &str,
+        default_target: Option<&str>,
+    ) -> Result<RemoteProfile, ScribeError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            label: &'a str,
+            description: &'a str,
+            prompt: &'a str,
+            default_target: Option<&'a str>,
+        }
+        let url = self.endpoint(&["v1", "memos", "profiles"])?;
+        self.send_json(
+            self.standard_client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&Body {
+                    label,
+                    description,
+                    prompt,
+                    default_target,
+                }),
+            false,
+        )
+    }
+
+    /// `PUT /v1/memos/profiles/{id}`
+    pub fn update_profile(
+        &self,
+        id: &str,
+        label: &str,
+        description: &str,
+        prompt: &str,
+        default_target: Option<&str>,
+    ) -> Result<RemoteProfile, ScribeError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            label: &'a str,
+            description: &'a str,
+            prompt: &'a str,
+            default_target: Option<&'a str>,
+        }
+        let url = self.endpoint(&["v1", "memos", "profiles", id])?;
+        self.send_json(
+            self.standard_client
+                .put(url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&Body {
+                    label,
+                    description,
+                    prompt,
+                    default_target,
+                }),
+            false,
+        )
+    }
+
+    /// `DELETE /v1/memos/profiles/{id}`
+    pub fn delete_profile(&self, id: &str) -> Result<(), ScribeError> {
+        let url = self.endpoint(&["v1", "memos", "profiles", id])?;
+        self.send_empty(self.standard_client.delete(url))
+    }
+
+    /// `PATCH /v1/memos/profiles/{id}/target`
+    pub fn set_profile_target(
+        &self,
+        profile_id: &str,
+        target_id: Option<&str>,
+    ) -> Result<(), ScribeError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            default_target: Option<&'a str>,
+        }
+        let url = self.endpoint(&["v1", "memos", "profiles", profile_id, "target"])?;
+        self.send_empty(
+            self.standard_client
+                .patch(url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&Body {
+                    default_target: target_id,
+                }),
+        )
+    }
+
+    /// `GET /v1/memos?limit=...(&before=...)`
+    pub fn list_memos(
+        &self,
+        limit: usize,
+        before: Option<&str>,
+    ) -> Result<RemoteMemoPage, ScribeError> {
+        let mut url = self.endpoint(&["v1", "memos"])?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("limit", &limit.to_string());
+            if let Some(cursor) = before {
+                qp.append_pair("before", cursor);
+            }
+        }
+        let env: MemosEnvelope = self.send_json(self.standard_client.get(url), false)?;
+        Ok(match env {
+            MemosEnvelope::Page(page) => page,
+            MemosEnvelope::List(memos) => RemoteMemoPage {
+                memos,
+                next_before: None,
+                has_more: false,
+            },
+        })
+    }
+
+    /// `GET /v1/memos/{id}`
+    pub fn get_memo(&self, memo_id: &str) -> Result<RemoteMemo, ScribeError> {
+        let url = self.endpoint(&["v1", "memos", memo_id])?;
+        self.send_json(self.standard_client.get(url), false)
+    }
+
+    /// `POST /v1/memos` (JSON `application/json`, e.g. `origin: "desktop_typed"`)
+    pub fn create_text_memo(
+        &self,
+        transcript: &str,
+        origin: &str,
+    ) -> Result<RemoteMemo, ScribeError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            transcript: &'a str,
+            origin: &'a str,
+        }
+        let url = self.endpoint(&["v1", "memos"])?;
+        self.send_json(
+            self.standard_client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&Body { transcript, origin }),
+            false,
+        )
+    }
+
+    /// `PATCH /v1/memos/{id}/transcript`
+    pub fn update_transcript(
+        &self,
+        memo_id: &str,
+        transcript: &str,
+        expected_revision: u64,
+    ) -> Result<RemoteMemo, ScribeError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            transcript: &'a str,
+            expected_revision: u64,
+        }
+        let url = self.endpoint(&["v1", "memos", memo_id, "transcript"])?;
+        self.send_json(
+            self.standard_client
+                .patch(url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&Body {
+                    transcript,
+                    expected_revision,
+                }),
+            false,
+        )
+    }
+
+    /// `POST /v1/memos/{id}/process` with `Idempotency-Key` header.
+    pub fn process_memo(
+        &self,
+        memo_id: &str,
+        profile_id: &str,
+        target_id: &str,
+        steering: &str,
+        expected_revision: u64,
+        idempotency_key: &str,
+    ) -> Result<RemoteOutput, ScribeError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            profile_id: &'a str,
+            target_id: &'a str,
+            steering: &'a str,
+            expected_revision: u64,
+        }
+        let url = self.endpoint(&["v1", "memos", memo_id, "process"])?;
+        let idem_header = HeaderName::from_static("idempotency-key");
+        let idem_val =
+            HeaderValue::from_str(idempotency_key).map_err(|_| ScribeError::BadRequest)?;
+        self.send_json(
+            self.process_client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .header(idem_header, idem_val)
+                .json(&Body {
+                    profile_id,
+                    target_id,
+                    steering,
+                    expected_revision,
+                }),
+            true,
+        )
+    }
+
+    /// `GET /v1/memos/{id}/jobs/{idempotencyKey}`
+    pub fn reconcile_job(
+        &self,
+        memo_id: &str,
+        idempotency_key: &str,
+    ) -> Result<RemoteJobStatus, ScribeError> {
+        let url = self.endpoint(&["v1", "memos", memo_id, "jobs", idempotency_key])?;
+        let resp = self
+            .attach_auth(self.standard_client.get(url))
+            .send()
+            .map_err(|e| Self::map_transport_err(e, false))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(RemoteJobStatus::NotFound);
+        }
+        Self::map_status(resp.status(), false)?;
+        let bytes = Self::read_bounded_body(resp, false)?;
+        let dto: JobStatusDto =
+            serde_json::from_slice(&bytes).map_err(|_| ScribeError::InvalidResponse)?;
+        match dto.status.as_str() {
+            "pending" | "running" => Ok(RemoteJobStatus::Pending),
+            "succeeded" | "completed" => {
+                let output_id = dto
+                    .output_id
+                    .or_else(|| dto.output.as_ref().map(|o| o.id.clone()))
+                    .unwrap_or_default();
+                Ok(RemoteJobStatus::Succeeded {
+                    output_id,
+                    output: dto.output,
+                })
+            }
+            "not_found" => Ok(RemoteJobStatus::NotFound),
+            "failed" => Ok(RemoteJobStatus::Failed {
+                status: dto.error_status.unwrap_or_else(|| "failed".to_string()),
+            }),
+            _ => Err(ScribeError::InvalidResponse),
+        }
+    }
+
+    /// `DELETE /v1/memos/{id}`
+    pub fn delete_memo(&self, memo_id: &str) -> Result<(), ScribeError> {
+        let url = self.endpoint(&["v1", "memos", memo_id])?;
+        self.send_empty(self.standard_client.delete(url))
+    }
+
+    /// `DELETE /v1/memos/{id}/outputs/{outputId}`
+    pub fn delete_output(&self, memo_id: &str, output_id: &str) -> Result<(), ScribeError> {
+        let url = self.endpoint(&["v1", "memos", memo_id, "outputs", output_id])?;
+        self.send_empty(self.standard_client.delete(url))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    struct ParsedHttpReq {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body: String,
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<ParsedHttpReq> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).ok()? == 0 {
+            return None;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let target = parts.next()?.to_string();
+
+        let mut headers = HashMap::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).ok()?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_string();
+                if key == "content-length" {
+                    content_len = val.parse().unwrap_or(0);
+                }
+                headers.insert(key, val);
+            }
+        }
+
+        let mut body_bytes = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body_bytes).ok()?;
+        }
+        let body = String::from_utf8_lossy(&body_bytes).to_string();
+
+        Some(ParsedHttpReq {
+            method,
+            target,
+            headers,
+            body,
+        })
+    }
+
+    fn write_http_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn spawn_mock_server<F>(max_requests: usize, handler: F) -> (String, thread::JoinHandle<()>)
+    where
+        F: Fn(&ParsedHttpReq, &mut std::net::TcpStream) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let handler = Arc::new(handler);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if let Some(req) = read_http_request(&mut stream) {
+                    handler(&req, &mut stream);
+                }
+            }
+        });
+        (base_url, handle)
+    }
+
+    #[test]
+    fn url_scheme_guard_enforces_https_or_loopback_only() {
+        // Accepted URLs
+        assert!(validate_server_url("https://scribe.example.test").is_ok());
+        assert!(validate_server_url("https://scribe.example.test/api/").is_ok());
+        assert!(validate_server_url("http://127.0.0.1:8787").is_ok());
+        assert!(validate_server_url("http://localhost:8787").is_ok());
+        assert!(validate_server_url("http://[::1]:8787").is_ok());
+
+        // Rejected URLs: plaintext non-loopback, embedded credentials, query/fragment, bad scheme
+        assert!(validate_server_url("http://scribe.example.test").is_err());
+        assert!(validate_server_url("https://user:pass@scribe.example.test").is_err());
+        assert!(validate_server_url("https://scribe.example.test?foo=bar").is_err());
+        assert!(validate_server_url("https://scribe.example.test#frag").is_err());
+        assert!(validate_server_url("ftp://scribe.example.test").is_err());
+        assert!(validate_server_url("   ").is_err());
+    }
+
+    #[test]
+    fn hermetic_loopback_health_targets_profiles_and_memos() {
+        let (base_url, handle) = spawn_mock_server(4, |req, stream| match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/healthz") => write_http_response(stream, "200 OK", r#"{"ok":true}"#),
+            ("GET", "/v1/memos/targets") => write_http_response(
+                stream,
+                "200 OK",
+                r#"{"targets":[{"id":"voice","label":"Voice LLM","detail":"Fast","model":"llm.voice","provider":"anvil-serving","builtin":true}]}"#,
+            ),
+            ("GET", "/v1/memos/profiles") => write_http_response(
+                stream,
+                "200 OK",
+                r#"{"profiles":[{"id":"email","label":"Email","description":"Polished","prompt":"Rewrite","builtin":true,"default_target":"voice"}]}"#,
+            ),
+            ("GET", "/v1/memos?limit=25") => write_http_response(
+                stream,
+                "200 OK",
+                r#"{"memos":[{"id":"m-1","origin":"glasses","training_policy":"excluded_device_terms","created_at":100,"updated_at":110,"transcript":"Glasses note","revision":2,"outputs":[]}],"has_more":false}"#,
+            ),
+            _ => write_http_response(stream, "404 Not Found", "{}"),
+        });
+
+        let client = ScribeClient::new(&base_url, None).expect("client");
+        client.healthz().expect("healthz ok");
+
+        let targets = client.list_targets().expect("targets ok");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].model, "llm.voice");
+
+        let profiles = client.list_profiles().expect("profiles ok");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].default_target.as_deref(), Some("voice"));
+
+        let page = client.list_memos(25, None).expect("memos ok");
+        assert_eq!(page.memos.len(), 1);
+        let memo_rec = page.memos[0].clone().into_memo_record();
+        assert_eq!(memo_rec.origin, MemoOrigin::Glasses);
+        assert!(memo_rec.is_training_excluded());
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hermetic_loopback_memo_lifecycle_conflict_process_reconcile_and_deletes() {
+        let seen_idem = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_idem_srv = Arc::clone(&seen_idem);
+
+        let (base_url, handle) = spawn_mock_server(9, move |req, stream| {
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/memos") => {
+                    assert!(req.body.contains("desktop_typed"));
+                    write_http_response(
+                        stream,
+                        "201 Created",
+                        r#"{"id":"srv-m1","origin":"desktop_typed","transcript":"Hello world","revision":1,"created_at":1000,"updated_at":1000,"outputs":[]}"#,
+                    );
+                }
+                ("PATCH", "/v1/memos/srv-m1/transcript") => {
+                    if req.body.contains("\"expected_revision\":99") {
+                        write_http_response(stream, "409 Conflict", r#"{"error":"stale_rev"}"#);
+                    } else {
+                        write_http_response(
+                            stream,
+                            "200 OK",
+                            r#"{"id":"srv-m1","origin":"desktop_typed","transcript":"Hello updated","revision":2,"created_at":1000,"updated_at":1005,"outputs":[]}"#,
+                        );
+                    }
+                }
+                ("POST", "/v1/memos/srv-m1/process") => {
+                    if let Some(key) = req.headers.get("idempotency-key") {
+                        seen_idem_srv.lock().unwrap().push(key.clone());
+                    }
+                    write_http_response(
+                        stream,
+                        "200 OK",
+                        r#"{"id":"out-7","job_id":"job-7","profile_id":"email","profile_label":"Email","target_id":"voice","target_label":"Voice LLM","target_model":"llm.voice","model":"llm.voice","mode":"base","text":"Subject: Hello\n\nHi,\n\nHello updated.\n\nBest,","source_revision":2,"steering_revision":0,"created_at":1010}"#,
+                    );
+                }
+                ("GET", "/v1/memos/srv-m1/jobs/idem-ok") => write_http_response(
+                    stream,
+                    "200 OK",
+                    r#"{"status":"succeeded","output_id":"out-7"}"#,
+                ),
+                ("GET", "/v1/memos/srv-m1/jobs/idem-pending") => {
+                    write_http_response(stream, "200 OK", r#"{"status":"pending"}"#);
+                }
+                ("GET", "/v1/memos/srv-m1/jobs/idem-missing") => {
+                    write_http_response(stream, "404 Not Found", "{}");
+                }
+                ("DELETE", "/v1/memos/srv-m1/outputs/out-7") => {
+                    write_http_response(stream, "204 No Content", "");
+                }
+                ("PATCH", "/v1/memos/profiles/email/target") => {
+                    assert!(req.body.contains("primary"));
+                    write_http_response(stream, "200 OK", r#"{"ok":true}"#);
+                }
+                _ => write_http_response(stream, "404 Not Found", "{}"),
+            }
+        });
+
+        let client = ScribeClient::new(&base_url, None).expect("client");
+
+        let created = client
+            .create_text_memo("Hello world", "desktop_typed")
+            .expect("create memo");
+        assert_eq!(created.id, "srv-m1");
+
+        // 409 Conflict check
+        let conflict = client.update_transcript("srv-m1", "Stale", 99);
+        assert_eq!(conflict, Err(ScribeError::Conflict));
+
+        // Valid update_transcript
+        let updated = client
+            .update_transcript("srv-m1", "Hello updated", 1)
+            .expect("update transcript");
+        assert_eq!(updated.revision, 2);
+
+        // process_memo sends Idempotency-Key header
+        let out = client
+            .process_memo("srv-m1", "email", "voice", "", 2, "idem-ok")
+            .expect("process memo");
+        assert_eq!(out.id, "out-7");
+        assert_eq!(out.model, "llm.voice");
+        assert_eq!(seen_idem.lock().unwrap().as_slice(), &["idem-ok"]);
+
+        // Reconcile variants: Succeeded, Pending, NotFound
+        assert_eq!(
+            client.reconcile_job("srv-m1", "idem-ok").unwrap(),
+            RemoteJobStatus::Succeeded {
+                output_id: "out-7".into(),
+                output: None
+            }
+        );
+        assert_eq!(
+            client.reconcile_job("srv-m1", "idem-pending").unwrap(),
+            RemoteJobStatus::Pending
+        );
+        assert_eq!(
+            client.reconcile_job("srv-m1", "idem-missing").unwrap(),
+            RemoteJobStatus::NotFound
+        );
+
+        // Delete output + set profile target
+        client
+            .delete_output("srv-m1", "out-7")
+            .expect("delete output");
+        client
+            .set_profile_target("email", Some("primary"))
+            .expect("set profile target");
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hermetic_loopback_dropped_connection_and_timeout_map_without_leaking_body() {
+        let (base_url, handle) = spawn_mock_server(2, |req, stream| {
+            match req.target.as_str() {
+                "/v1/memos/m-drop/process" => {
+                    // Simulate mid-flight drop with sensitive text never returned in ScribeError
+                    drop(stream.shutdown(std::net::Shutdown::Both));
+                }
+                "/healthz" => {
+                    // Sleep longer than fast test timeout to verify TimedOut mapping
+                    thread::sleep(Duration::from_millis(260));
+                    write_http_response(stream, "200 OK", r#"{"secret":"never-shown"}"#);
+                }
+                _ => write_http_response(stream, "500 Internal Server Error", "internal_secret_body"),
+            }
+        });
+
+        let client = ScribeClient::with_timeouts(
+            &base_url,
+            None,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+            Duration::from_millis(200),
+        )
+        .expect("client");
+
+        let drop_err = client
+            .process_memo("m-drop", "email", "voice", "", 1, "idem-drop")
+            .expect_err("must fail with UnknownOutcome");
+        assert_eq!(drop_err, ScribeError::UnknownOutcome);
+        assert!(!drop_err.user_message().contains("m-drop"));
+
+        let timeout_err = client.healthz().expect_err("must time out");
+        assert_eq!(timeout_err, ScribeError::TimedOut);
+        assert!(!timeout_err.user_message().contains("never-shown"));
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hermetic_loopback_profile_crud_delete_memo_and_redirect_refusal() {
+        let (base_url, handle) = spawn_mock_server(5, |req, stream| {
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/memos/profiles") => write_http_response(
+                    stream,
+                    "201 Created",
+                    r#"{"id":"standup","label":"Standup","description":"Daily","prompt":"Bullets","builtin":false,"default_target":"voice"}"#,
+                ),
+                ("PUT", "/v1/memos/profiles/standup") => write_http_response(
+                    stream,
+                    "200 OK",
+                    r#"{"id":"standup","label":"Daily Standup","description":"Updated","prompt":"3 bullets","builtin":false,"default_target":"primary"}"#,
+                ),
+                ("DELETE", "/v1/memos/profiles/standup") => {
+                    write_http_response(stream, "204 No Content", "");
+                }
+                ("DELETE", "/v1/memos/srv-m1") => {
+                    write_http_response(stream, "204 No Content", "");
+                }
+                ("GET", "/healthz") => {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: https://other.example.test/healthz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                _ => write_http_response(stream, "404 Not Found", "{}"),
+            }
+        });
+
+        let client = ScribeClient::new(&base_url, None).expect("client");
+
+        let created = client
+            .create_profile("Standup", "Daily", "Bullets", Some("voice"))
+            .expect("create profile");
+        assert_eq!(created.id, "standup");
+
+        let updated = client
+            .update_profile("standup", "Daily Standup", "Updated", "3 bullets", Some("primary"))
+            .expect("update profile");
+        assert_eq!(updated.label, "Daily Standup");
+        assert_eq!(updated.default_target.as_deref(), Some("primary"));
+
+        client.delete_profile("standup").expect("delete profile");
+        client.delete_memo("srv-m1").expect("delete memo");
+
+        // Automatic redirects must be refused (no credential/header leakage)
+        assert_eq!(client.healthz(), Err(ScribeError::InvalidResponse));
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn path_segment_guard_rejects_traversal_and_empty_ids_without_network() {
+        let client = ScribeClient::new("http://127.0.0.1:9", None).expect("client");
+        assert_eq!(client.delete_memo(".."), Err(ScribeError::BadRequest));
+        assert_eq!(client.delete_memo("."), Err(ScribeError::BadRequest));
+        assert_eq!(client.delete_memo(""), Err(ScribeError::BadRequest));
+        assert_eq!(client.delete_memo("a/b"), Err(ScribeError::BadRequest));
+        assert_eq!(client.delete_output("m1", ".."), Err(ScribeError::BadRequest));
+        assert_eq!(client.delete_output("m1", "x\\y"), Err(ScribeError::BadRequest));
+        assert_eq!(
+            client.set_profile_target("..", Some("voice")),
+            Err(ScribeError::BadRequest)
+        );
+    }
+
+    #[test]
+    fn malformed_process_200_maps_to_unknown_outcome_while_read_maps_to_invalid_response() {
+        let (base_url, handle) = spawn_mock_server(2, |req, stream| match req.target.as_str() {
+            "/v1/memos/m1/process" => {
+                // Server returned 200 OK (may have committed) with malformed JSON
+                write_http_response(stream, "200 OK", "{truncated_json");
+            }
+            "/v1/memos/targets" => {
+                write_http_response(stream, "200 OK", "{not_json");
+            }
+            _ => write_http_response(stream, "404 Not Found", "{}"),
+        });
+
+        let client = ScribeClient::new(&base_url, None).expect("client");
+        assert_eq!(
+            client.process_memo("m1", "email", "voice", "", 1, "idem-bad-json"),
+            Err(ScribeError::UnknownOutcome)
+        );
+        assert_eq!(client.list_targets(), Err(ScribeError::InvalidResponse));
+
+        handle.join().unwrap();
+    }
+}

@@ -24,10 +24,12 @@ use gpui::{
 
 use crate::core::{
     ConnectionMode, DEFAULT_SCALE_INDEX, FIXTURE_IDENTITY, FIXTURE_LIMITS, FREEFORM_PROFILE_ID,
-    MemoOrigin, ProfileInput, RewriteBlocker, RouteMode, StatusTone, TEXT_SCALES, TargetInput,
-    WorkspaceState, format_bytes, format_relative_time,
+    MemoOrigin, ProfileInput, RemoteConnectionStatus, RewriteBlocker, RouteMode, StatusTone,
+    TEXT_SCALES, TargetInput, UnresolvedJob, WorkspaceState, compose_rewrite_steering,
+    format_bytes, format_relative_time,
 };
 use crate::icons::{Icon, icon};
+use crate::scribe_client::{RemoteJobStatus, ScribeClient, ScribeError, origin_wire_str};
 use crate::share::{ShareOutcome, share_text};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{Theme, ThemeMode};
@@ -137,9 +139,22 @@ fn mono_font_family() -> &'static str {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PendingSendRequest {
+    memo_id: String,
+    profile_id: String,
+    target_id: String,
+    steering: String,
+    from_history: bool,
+}
+
 pub struct AnvilScribeApp {
     focus_handle: FocusHandle,
     workspace: WorkspaceState,
+    remote_client: Option<ScribeClient>,
+    remote_session_gen: u64,
+    pending_send_confirm: Option<PendingSendRequest>,
+    reconciling_memo_id: Option<String>,
     active_tab: WorkspaceTab,
     settings_section: SettingsSection,
     theme_mode: ThemeMode,
@@ -271,7 +286,7 @@ impl AnvilScribeApp {
         let server_url_input = cx.new(|cx| {
             TextInput::new(
                 "server-url-input",
-                "https://scribe.example.test",
+                "http://127.0.0.1:8787 or https://scribe.example.test",
                 false,
                 1,
                 0.875,
@@ -365,6 +380,10 @@ impl AnvilScribeApp {
             focus_handle: cx.focus_handle(),
             draft_conn_mode: workspace.settings.connection_mode,
             workspace,
+            remote_client: None,
+            remote_session_gen: 0,
+            pending_send_confirm: None,
+            reconciling_memo_id: None,
             active_tab: WorkspaceTab::Compose,
             settings_section: SettingsSection::General,
             theme_mode,
@@ -554,7 +573,644 @@ impl AnvilScribeApp {
         self.copied_flash_key.as_deref() == Some(key)
     }
 
-    fn trigger_rewrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // -----------------------------------------------------------------------
+    // Remote Anvil Scribe v3 connection, sync, rewrite, reconciliation & CRUD
+
+    /// Returns the active remote client and current session generation ONLY when connected.
+    fn active_remote_client(&self) -> Option<(ScribeClient, u64)> {
+        if !self.workspace.is_remote_connected() {
+            return None;
+        }
+        self.remote_client
+            .clone()
+            .map(|client| (client, self.remote_session_gen))
+    }
+
+    fn connect_or_sync_remote(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.workspace_locked() {
+            return;
+        }
+        let session_gen = self.remote_session_gen.wrapping_add(1);
+        self.remote_session_gen = session_gen;
+        self.pending_send_confirm = None;
+        self.reconciling_memo_id = None;
+
+        let raw_url = self.server_url_input.read(cx).text().trim().to_string();
+        let client = match ScribeClient::new(&raw_url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                self.remote_client = None;
+                self.workspace
+                    .set_connection_error(err.user_message().to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let normalized_url = client.base_url_str().to_string();
+        self.workspace.set_connection_connecting(normalized_url.clone());
+        self.draft_conn_mode = ConnectionMode::Scribe;
+        cx.notify();
+
+        let client_for_task = client.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client_for_task.healthz()?;
+                    let targets = client_for_task.list_targets()?;
+                    let profiles = client_for_task.list_profiles()?;
+                    let memo_page = client_for_task.list_memos(50, None)?;
+                    Ok::<_, ScribeError>((targets, profiles, memo_page))
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.remote_session_gen != session_gen {
+                    return;
+                }
+                if this.workspace.workspace_locked() {
+                    this.remote_client = None;
+                    this.workspace.set_connection_error(
+                        "Sync skipped while recording or rewriting; retry when idle.".to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok((remote_targets, remote_profiles, memo_page)) => {
+                        let targets = remote_targets
+                            .into_iter()
+                            .map(|t| t.into_model_target())
+                            .collect();
+                        let profiles = remote_profiles
+                            .into_iter()
+                            .map(|p| p.into_scribe_profile())
+                            .collect();
+                        let memos = memo_page
+                            .memos
+                            .into_iter()
+                            .map(|m| m.into_memo_record())
+                            .collect();
+                        this.remote_client = Some(client);
+                        this.pending_send_confirm = None;
+                        this.workspace.apply_remote_sync(
+                            normalized_url,
+                            targets,
+                            profiles,
+                            memos,
+                            unix_now_ms(),
+                        );
+                        this.sync_active_memo_to_inputs(cx);
+                    }
+                    Err(err) => {
+                        this.remote_client = None;
+                        this.workspace
+                            .set_connection_error(err.user_message().to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn disconnect_remote(&mut self, cx: &mut Context<Self>) {
+        self.remote_session_gen = self.remote_session_gen.wrapping_add(1);
+        self.remote_client = None;
+        self.pending_send_confirm = None;
+        self.reconciling_memo_id = None;
+        self.draft_conn_mode = ConnectionMode::Offline;
+        self.workspace.disconnect_remote();
+        cx.notify();
+    }
+
+    fn request_rewrite_for_memo(
+        &mut self,
+        memo_id: String,
+        profile_id: String,
+        target_id: String,
+        steering: String,
+        from_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = OpenMenu::None;
+        if self.active_remote_client().is_some() {
+            if self.workspace.needs_first_send_confirmation() {
+                self.pending_send_confirm = Some(PendingSendRequest {
+                    memo_id,
+                    profile_id,
+                    target_id,
+                    steering,
+                    from_history,
+                });
+                cx.notify();
+                return;
+            }
+            self.dispatch_remote_rewrite(
+                memo_id,
+                profile_id,
+                target_id,
+                steering,
+                from_history,
+                cx,
+            );
+        } else if from_history {
+            match self.workspace.reencode_memo(
+                &memo_id,
+                &profile_id,
+                &target_id,
+                &steering,
+                unix_now_ms(),
+            ) {
+                Ok(out) => {
+                    self.history_feedback = Some((
+                        memo_id,
+                        StatusTone::Success,
+                        format!("Added {}.", out.tab_label()),
+                    ));
+                }
+                Err(blocker) => {
+                    self.history_feedback = Some((
+                        memo_id,
+                        StatusTone::Warning,
+                        blocker.message().to_string(),
+                    ));
+                }
+            }
+            cx.notify();
+        } else {
+            self.trigger_local_fixture_rewrite(window, cx);
+        }
+    }
+
+    fn confirm_and_send_pending(&mut self, cx: &mut Context<Self>) {
+        let Some(req) = self.pending_send_confirm.take() else {
+            return;
+        };
+        self.workspace.confirm_remote_send();
+        self.dispatch_remote_rewrite(
+            req.memo_id,
+            req.profile_id,
+            req.target_id,
+            req.steering,
+            req.from_history,
+            cx,
+        );
+    }
+
+    fn dispatch_remote_rewrite(
+        &mut self,
+        memo_id: String,
+        profile_id: String,
+        target_id: String,
+        steering: String,
+        from_history: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((client, session_gen)) = self.active_remote_client() else {
+            return;
+        };
+        let pending = match self.workspace.begin_rewrite_for_memo(
+            &memo_id,
+            &profile_id,
+            &target_id,
+            &steering,
+        ) {
+            Ok(p) => p,
+            Err(blocker) => {
+                if from_history {
+                    self.history_feedback = Some((
+                        memo_id,
+                        StatusTone::Warning,
+                        blocker.message().to_string(),
+                    ));
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let Some(memo_snapshot) = self
+            .workspace
+            .memos
+            .iter()
+            .find(|m| m.id == memo_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let profile_opt = self.workspace.find_profile(&pending.profile_id);
+        let composed_steering =
+            compose_rewrite_steering(profile_opt.as_ref(), &pending.user_steering);
+        let idempotency_key = uuid::Uuid::new_v4().to_string();
+        let origin_str = origin_wire_str(memo_snapshot.origin);
+        let existing_remote_id = memo_snapshot.remote_id.clone();
+        let existing_remote_rev = memo_snapshot.remote_revision;
+
+        let job_id = pending.job_id.clone();
+        let prof_id_for_out = pending.profile_id.clone();
+        let prof_label_for_out = pending.profile_label.clone();
+        let target_id_for_out = pending.target_id.clone();
+        let target_label_for_out = pending.target_label.clone();
+        let target_model_for_out = pending.target_model.clone();
+        let source_rev = pending.source_revision;
+        let steering_rev = pending.steering_revision;
+        let transcript_payload = pending.transcript.clone();
+        let idem_for_task = idempotency_key.clone();
+
+        cx.notify();
+
+        enum StepErr {
+            /// Failed before `POST /process` was ever sent (no `idempotency_key` dispatched).
+            PreProcess(Option<(String, u64)>, ScribeError),
+            /// Failed during `POST /process` after the memo was synced and `idempotency_key` sent.
+            Process(String, u64, ScribeError),
+        }
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    // Step 1: ensure memo exists on server and transcript is synced.
+                    let (rid, rev) = match existing_remote_id {
+                        None => {
+                            let created = client
+                                .create_text_memo(&transcript_payload, origin_str)
+                                .map_err(|e| StepErr::PreProcess(None, e))?;
+                            (created.id, created.revision.max(1))
+                        }
+                        Some(rid) => {
+                            let updated = client
+                                .update_transcript(&rid, &transcript_payload, existing_remote_rev)
+                                .map_err(|e| {
+                                    StepErr::PreProcess(Some((rid.clone(), existing_remote_rev)), e)
+                                })?;
+                            (rid, updated.revision.max(existing_remote_rev))
+                        }
+                    };
+
+                    // Step 2: dispatch `/process` with fresh `Idempotency-Key`.
+                    let out = client
+                        .process_memo(
+                            &rid,
+                            &prof_id_for_out,
+                            &target_id_for_out,
+                            &composed_steering,
+                            rev,
+                            &idem_for_task,
+                        )
+                        .map_err(|e| StepErr::Process(rid.clone(), rev, e))?;
+
+                    Ok::<_, StepErr>((rid, rev, out))
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                // Strict async completion guard: ignore stale/cancelled/disconnected tasks.
+                let still_matching = this.remote_session_gen == session_gen
+                    && this
+                        .workspace
+                        .pending_rewrite
+                        .as_ref()
+                        .is_some_and(|p| p.job_id == job_id);
+                if !still_matching {
+                    return;
+                }
+
+                match res {
+                    Ok((rid, rev, remote_out)) => {
+                        let memo_out = remote_out.into_memo_output(
+                            &pending.profile_id,
+                            &prof_label_for_out,
+                            &pending.target_id,
+                            &target_label_for_out,
+                            &target_model_for_out,
+                            source_rev,
+                            steering_rev,
+                            true,
+                        );
+                        let label = memo_out.tab_label();
+                        this.workspace.record_remote_output(
+                            Some(&job_id),
+                            &memo_id,
+                            memo_out,
+                            Some(rid),
+                            Some(rev),
+                            unix_now_ms(),
+                        );
+                        if from_history {
+                            this.history_feedback = Some((
+                                memo_id.clone(),
+                                StatusTone::Success,
+                                format!("Added {label}."),
+                            ));
+                        }
+                    }
+                    Err(StepErr::Process(
+                        rid,
+                        rev,
+                        ScribeError::UnknownOutcome | ScribeError::TimedOut,
+                    )) => {
+                        this.workspace
+                            .apply_remote_memo_sync(&memo_id, rid.clone(), rev);
+                        this.workspace.mark_job_unresolved(
+                            Some(&job_id),
+                            UnresolvedJob {
+                                memo_id: memo_id.clone(),
+                                remote_memo_id: rid,
+                                idempotency_key,
+                                profile_id: pending.profile_id,
+                                profile_label: prof_label_for_out,
+                                target_id: pending.target_id,
+                                target_label: target_label_for_out,
+                                target_model: target_model_for_out,
+                                steering: pending.user_steering,
+                                source_revision: source_rev,
+                                steering_revision: steering_rev,
+                            },
+                        );
+                        if from_history {
+                            this.history_feedback = Some((
+                                memo_id.clone(),
+                                StatusTone::Warning,
+                                ScribeError::UnknownOutcome.user_message().to_string(),
+                            ));
+                        }
+                    }
+                    Err(StepErr::Process(rid, rev, err)) => {
+                        this.workspace.apply_remote_memo_sync(&memo_id, rid, rev);
+                        let msg = err.user_message().to_string();
+                        this.workspace.fail_pending_rewrite(
+                            &job_id,
+                            StatusTone::Warning,
+                            msg.clone(),
+                        );
+                        if from_history {
+                            this.history_feedback =
+                                Some((memo_id.clone(), StatusTone::Warning, msg));
+                        }
+                    }
+                    Err(StepErr::PreProcess(maybe_sync, err)) => {
+                        if let Some((rid, rev)) = maybe_sync {
+                            this.workspace.apply_remote_memo_sync(&memo_id, rid, rev);
+                        }
+                        let msg = err.user_message().to_string();
+                        this.workspace.fail_pending_rewrite(
+                            &job_id,
+                            StatusTone::Warning,
+                            msg.clone(),
+                        );
+                        if from_history {
+                            this.history_feedback =
+                                Some((memo_id.clone(), StatusTone::Warning, msg));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reconcile_unresolved_job(&mut self, memo_id: String, cx: &mut Context<Self>) {
+        if self.reconciling_memo_id.as_deref() == Some(memo_id.as_str()) {
+            return;
+        }
+        let Some((client, session_gen)) = self.active_remote_client() else {
+            return;
+        };
+        let Some(job) = self.workspace.unresolved_job_for(&memo_id).cloned() else {
+            return;
+        };
+        self.reconciling_memo_id = Some(memo_id.clone());
+        cx.notify();
+
+        let job_for_task = job.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let status = client.reconcile_job(
+                        &job_for_task.remote_memo_id,
+                        &job_for_task.idempotency_key,
+                    )?;
+                    let resolved_out = match &status {
+                        RemoteJobStatus::Succeeded { output_id, output } => {
+                            if let Some(o) = output.clone() {
+                                Some(o)
+                            } else {
+                                let memo = client.get_memo(&job_for_task.remote_memo_id)?;
+                                memo.outputs
+                                    .into_iter()
+                                    .find(|o| &o.id == output_id)
+                            }
+                        }
+                        _ => None,
+                    };
+                    Ok::<_, ScribeError>((status, resolved_out))
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.remote_session_gen != session_gen
+                    || this.reconciling_memo_id.as_deref() != Some(memo_id.as_str())
+                {
+                    return;
+                }
+                this.reconciling_memo_id = None;
+                match result {
+                    Ok((RemoteJobStatus::Succeeded { .. }, Some(remote_out))) => {
+                        let out = remote_out.into_memo_output(
+                            &job.profile_id,
+                            &job.profile_label,
+                            &job.target_id,
+                            &job.target_label,
+                            &job.target_model,
+                            job.source_revision,
+                            job.steering_revision,
+                            true,
+                        );
+                        let tab_lbl = out.tab_label();
+                        // Pass `None` for expected_job_id so reconcile never clears an unrelated pending_rewrite.
+                        this.workspace.record_remote_output(
+                            None,
+                            &memo_id,
+                            out,
+                            Some(job.remote_memo_id.clone()),
+                            None,
+                            unix_now_ms(),
+                        );
+                        let msg = format!("Reconciled: recovered {tab_lbl} from server.");
+                        this.workspace.status_notice = Some((StatusTone::Success, msg.clone()));
+                        this.history_feedback = Some((memo_id.clone(), StatusTone::Success, msg));
+                    }
+                    Ok((RemoteJobStatus::Succeeded { .. }, None)) => {
+                        this.workspace.clear_unresolved_job(&memo_id);
+                        let msg = "Reconciled: server reported completion. Sync now to refresh."
+                            .to_string();
+                        this.workspace.status_notice = Some((StatusTone::Info, msg.clone()));
+                        this.history_feedback = Some((memo_id.clone(), StatusTone::Info, msg));
+                    }
+                    Ok((RemoteJobStatus::Pending, _)) => {
+                        let msg =
+                            "Job is still running on the server. Try Reconcile again in a moment."
+                                .to_string();
+                        this.workspace.status_notice = Some((StatusTone::Info, msg.clone()));
+                        this.history_feedback = Some((memo_id.clone(), StatusTone::Info, msg));
+                    }
+                    Ok((RemoteJobStatus::Failed { .. } | RemoteJobStatus::NotFound, _)) => {
+                        this.workspace.clear_unresolved_job(&memo_id);
+                        let msg =
+                            "Reconciled: no output was committed. You can rewrite when ready."
+                                .to_string();
+                        this.workspace.status_notice = Some((StatusTone::Success, msg.clone()));
+                        this.history_feedback = Some((memo_id.clone(), StatusTone::Success, msg));
+                    }
+                    Err(err) => {
+                        let msg = err.user_message().to_string();
+                        this.workspace.status_notice = Some((StatusTone::Warning, msg.clone()));
+                        this.history_feedback = Some((memo_id.clone(), StatusTone::Warning, msg));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_memo_with_sync(&mut self, memo_id: &str, cx: &mut Context<Self>) {
+        let remote_id = self
+            .workspace
+            .memos
+            .iter()
+            .find(|m| m.id == memo_id)
+            .and_then(|m| m.remote_id.clone());
+        let active_client = self.active_remote_client();
+        self.pending_send_confirm = None;
+        self.expanded_history_memos.remove(memo_id);
+        self.workspace.clear_unresolved_job(memo_id);
+        self.workspace.delete_memo(memo_id, unix_now_ms());
+        self.sync_active_memo_to_inputs(cx);
+        cx.notify();
+
+        if let (Some((client, session_gen)), Some(rid)) = (active_client, remote_id) {
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { client.delete_memo(&rid) })
+                    .await;
+                if let Err(err) = res {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.remote_session_gen != session_gen {
+                            return;
+                        }
+                        this.workspace.last_error = Some(err.user_message().to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn delete_output_with_sync(&mut self, memo_id: &str, output_id: &str, cx: &mut Context<Self>) {
+        let remote_id = self
+            .workspace
+            .memos
+            .iter()
+            .find(|m| m.id == memo_id)
+            .and_then(|m| m.remote_id.clone());
+        let active_client = self.active_remote_client();
+        let out_id = output_id.to_string();
+        self.workspace.delete_output(memo_id, output_id);
+        self.page_feedback = None;
+        cx.notify();
+
+        if let (Some((client, session_gen)), Some(rid)) = (active_client, remote_id) {
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { client.delete_output(&rid, &out_id) })
+                    .await;
+                if let Err(err) = res {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.remote_session_gen != session_gen {
+                            return;
+                        }
+                        this.workspace.last_error = Some(err.user_message().to_string());
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn set_profile_target_with_sync(
+        &mut self,
+        profile_id: &str,
+        target_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .workspace
+            .set_profile_default_target(profile_id, target_id.clone())
+            .is_ok()
+        {
+            if let Some((client, session_gen)) = self.active_remote_client() {
+                let pid = profile_id.to_string();
+                cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            client.set_profile_target(&pid, target_id.as_deref())
+                        })
+                        .await;
+                    if let Err(err) = res {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.remote_session_gen != session_gen {
+                                return;
+                            }
+                            this.workspace.last_error = Some(err.user_message().to_string());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete_profile_with_sync(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        if self.workspace.delete_custom_profile(profile_id).is_ok() {
+            self.selected_profile_detail_id = "note".to_string();
+            if let Some((client, session_gen)) = self.active_remote_client() {
+                let pid = profile_id.to_string();
+                cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { client.delete_profile(&pid) })
+                        .await;
+                    if let Err(err) = res {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.remote_session_gen != session_gen {
+                                return;
+                            }
+                            this.workspace.last_error = Some(err.user_message().to_string());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn trigger_local_fixture_rewrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = OpenMenu::None;
         let Ok(pending) = self.workspace.begin_rewrite() else {
             cx.notify();
@@ -577,6 +1233,16 @@ impl AnvilScribeApp {
                 });
             })
             .detach();
+    }
+
+    fn trigger_rewrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let memo_id = self.workspace.active_memo_id.clone();
+        let profile_id = self.workspace.active_memo().selected_profile_id.clone();
+        let target_id = self.workspace.compose_target().id;
+        let steering = self.workspace.active_memo().steering.clone();
+        self.request_rewrite_for_memo(
+            memo_id, profile_id, target_id, steering, false, window, cx,
+        );
     }
 
     fn copy_text_to_clipboard(&self, text: String, cx: &mut Context<Self>) {
@@ -707,22 +1373,90 @@ impl AnvilScribeApp {
         if self.creating_profile {
             if let Ok(created) = self.workspace.create_custom_profile(ProfileInput {
                 id: None,
-                label,
-                description,
-                prompt,
-                default_target,
+                label: label.clone(),
+                description: description.clone(),
+                prompt: prompt.clone(),
+                default_target: default_target.clone(),
             }) {
+                let local_id = created.id.clone();
                 self.creating_profile = false;
-                self.selected_profile_detail_id = created.id;
+                self.selected_profile_detail_id = local_id.clone();
+                if let Some((client, session_gen)) = self.active_remote_client() {
+                    cx.spawn(async move |weak, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                client.create_profile(
+                                    &label,
+                                    &description,
+                                    &prompt,
+                                    default_target.as_deref(),
+                                )
+                            })
+                            .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.remote_session_gen != session_gen {
+                                return;
+                            }
+                            match res {
+                                Ok(remote_prof) => {
+                                    this.workspace
+                                        .rekey_custom_profile(&local_id, remote_prof.id.clone());
+                                    if this.selected_profile_detail_id == local_id {
+                                        this.selected_profile_detail_id = remote_prof.id;
+                                    }
+                                }
+                                Err(err) => {
+                                    this.workspace.last_error =
+                                        Some(err.user_message().to_string());
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
             }
         } else if let Some(edit_id) = self.editing_profile_id.clone() {
             if self
                 .workspace
-                .update_custom_profile(&edit_id, &label, &description, &prompt, default_target)
+                .update_custom_profile(
+                    &edit_id,
+                    &label,
+                    &description,
+                    &prompt,
+                    default_target.clone(),
+                )
                 .is_ok()
             {
                 self.editing_profile_id = None;
-                self.selected_profile_detail_id = edit_id;
+                self.selected_profile_detail_id = edit_id.clone();
+                if let Some((client, session_gen)) = self.active_remote_client() {
+                    cx.spawn(async move |weak, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                client.update_profile(
+                                    &edit_id,
+                                    &label,
+                                    &description,
+                                    &prompt,
+                                    default_target.as_deref(),
+                                )
+                            })
+                            .await;
+                        if let Err(err) = res {
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.remote_session_gen != session_gen {
+                                    return;
+                                }
+                                this.workspace.last_error = Some(err.user_message().to_string());
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                }
             }
         }
         cx.notify();
@@ -1224,6 +1958,13 @@ impl AnvilScribeApp {
             el
         };
 
+        let (route_dot, route_text) = match &self.workspace.connection_status {
+            RemoteConnectionStatus::Offline => (t.link, RouteMode::Fixture.label()),
+            RemoteConnectionStatus::Connecting { .. } => (t.brand, "Connecting\u{2026}"),
+            RemoteConnectionStatus::Connected { .. } => (t.good, "Anvil Scribe"),
+            RemoteConnectionStatus::Error { .. } => (t.bad, "Scribe error"),
+        };
+
         div()
             .relative()
             .flex()
@@ -1278,14 +2019,14 @@ impl AnvilScribeApp {
                             .border_1()
                             .border_color(t.border)
                             .bg(t.glass_strong)
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(t.link))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(route_dot))
                             .child(
                                 div()
                                     .font_family(mono_font_family())
                                     .text_size(rems(0.72))
                                     .text_color(t.muted)
                                     .whitespace_nowrap()
-                                    .child(RouteMode::Fixture.label()),
+                                    .child(route_text),
                             ),
                     )
                     .when(is_recording, |row| row.child(self.render_recording_badge())),
@@ -1542,6 +2283,7 @@ impl AnvilScribeApp {
                                     locked,
                                     |this, _, _, cx| {
                                         this.open_menu = OpenMenu::None;
+                                        this.pending_send_confirm = None;
                                         this.workspace.clear_compose(unix_now_ms());
                                         this.sync_active_memo_to_inputs(cx);
                                         this.page_feedback = None;
@@ -1822,6 +2564,124 @@ impl AnvilScribeApp {
                     .flex_col()
                     .max_h(px(72.0))
                     .child(self.steering_input.clone()),
+            )
+            // First-send explicit consent banner (shown once per connected server session)
+            .when_some(
+                self.pending_send_confirm
+                    .as_ref()
+                    .filter(|req| !req.from_history && req.memo_id == self.workspace.active_memo_id)
+                    .and_then(|_| self.workspace.connected_server_url().map(str::to_string)),
+                |pane, server_url| {
+                    pane.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(t.brand_border)
+                            .bg(t.bg)
+                            .child(
+                                div()
+                                    .text_size(rems(0.86))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(format!("Send transcript to {server_url}?")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.78))
+                                    .text_color(t.muted)
+                                    .child("Your transcript and steering will be sent to this Anvil Scribe server. This session will not ask again for this server."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(self.button(
+                                        "btn-confirm-send",
+                                        "Send",
+                                        None,
+                                        None,
+                                        ButtonKind::Primary,
+                                        true,
+                                        false,
+                                        |this, _, _, cx| this.confirm_and_send_pending(cx),
+                                        cx,
+                                    ))
+                                    .child(self.button(
+                                        "btn-decline-send",
+                                        "Cancel",
+                                        None,
+                                        None,
+                                        ButtonKind::Default,
+                                        true,
+                                        false,
+                                        |this, _, _, cx| {
+                                            this.pending_send_confirm = None;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            ),
+                    )
+                },
+            )
+            // Unknown-outcome reconciliation gate banner (blocks new remote rewrites until reconciled)
+            .when_some(
+                self.workspace
+                    .unresolved_job_for(&self.workspace.active_memo_id)
+                    .cloned(),
+                |pane, job| {
+                    let rec_memo_id = job.memo_id.clone();
+                    let is_reconciling =
+                        self.reconciling_memo_id.as_deref() == Some(rec_memo_id.as_str());
+                    pane.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(t.warn_border)
+                            .bg(t.bg)
+                            .child(
+                                div()
+                                    .text_size(rems(0.86))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.warn)
+                                    .child("Outcome unknown \u{2014} rewrite paused"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.78))
+                                    .text_color(t.muted)
+                                    .child("The connection dropped or timed out mid-rewrite. Reconcile checks whether the server committed the page before retrying."),
+                            )
+                            .child(
+                                div().flex().flex_row().gap(px(8.0)).child(self.button(
+                                    "btn-reconcile-job",
+                                    if is_reconciling {
+                                        "Reconciling\u{2026}"
+                                    } else {
+                                        "Reconcile"
+                                    },
+                                    None,
+                                    None,
+                                    ButtonKind::Primary,
+                                    true,
+                                    is_reconciling,
+                                    move |this, _, _, cx| {
+                                        this.reconcile_unresolved_job(rec_memo_id.clone(), cx);
+                                    },
+                                    cx,
+                                )),
+                            ),
+                    )
+                },
             )
             // Rewrite CTA (+ Cancel only while active)
             .child(
@@ -2487,11 +3347,9 @@ impl AnvilScribeApp {
                                                                 if let Some(out_id) =
                                                                     active_out_id.clone()
                                                                 {
-                                                                    this.workspace.delete_output(
-                                                                        &memo_id, &out_id,
+                                                                    this.delete_output_with_sync(
+                                                                        &memo_id, &out_id, cx,
                                                                     );
-                                                                    this.page_feedback = None;
-                                                                    cx.notify();
                                                                 }
                                                             },
                                                             cx,
@@ -2671,6 +3529,7 @@ impl AnvilScribeApp {
                                     locked && !is_active,
                                     move |this, _, _, cx| {
                                         if open_id != this.workspace.active_memo_id {
+                                            this.pending_send_confirm = None;
                                             this.workspace.select_memo(&open_id);
                                             this.sync_active_memo_to_inputs(cx);
                                         }
@@ -2688,10 +3547,7 @@ impl AnvilScribeApp {
                                     false,
                                     locked,
                                     move |this, _, _, cx| {
-                                        this.expanded_history_memos.remove(&del_memo_id);
-                                        this.workspace.delete_memo(&del_memo_id, unix_now_ms());
-                                        this.sync_active_memo_to_inputs(cx);
-                                        cx.notify();
+                                        this.delete_memo_with_sync(&del_memo_id, cx);
                                     },
                                     cx,
                                 )),
@@ -2744,7 +3600,18 @@ impl AnvilScribeApp {
                                     .text_color(t.text)
                                     .child("History"),
                             )
-                            .child(self.pill("Session only \u{00b7} Offline", PillTone::Neutral)),
+                            .child(self.pill(
+                                if self.workspace.is_remote_connected() {
+                                    "Anvil Scribe \u{00b7} Synced"
+                                } else {
+                                    "Session only \u{00b7} Offline"
+                                },
+                                if self.workspace.is_remote_connected() {
+                                    PillTone::Brand
+                                } else {
+                                    PillTone::Neutral
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -2762,6 +3629,7 @@ impl AnvilScribeApp {
                                 false,
                                 locked,
                                 |this, _, _, cx| {
+                                    this.pending_send_confirm = None;
                                     this.workspace.new_memo(unix_now_ms());
                                     this.sync_active_memo_to_inputs(cx);
                                     this.active_tab = WorkspaceTab::Compose;
@@ -2779,6 +3647,65 @@ impl AnvilScribeApp {
                         .child("\u{24d8} Finish or cancel active work in Compose before switching memos."),
                 )
             })
+            .when_some(
+                self.pending_send_confirm
+                    .as_ref()
+                    .filter(|req| req.from_history)
+                    .and_then(|_| self.workspace.connected_server_url().map(str::to_string)),
+                |d, server_url| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(t.brand_border)
+                            .bg(t.bg)
+                            .child(
+                                div()
+                                    .text_size(rems(0.82))
+                                    .text_color(t.text)
+                                    .child(format!("Send transcript to {server_url} to generate this output?")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(self.button(
+                                        "btn-hist-confirm-send",
+                                        "Send",
+                                        None,
+                                        None,
+                                        ButtonKind::Primary,
+                                        true,
+                                        false,
+                                        |this, _, _, cx| this.confirm_and_send_pending(cx),
+                                        cx,
+                                    ))
+                                    .child(self.button(
+                                        "btn-hist-decline-send",
+                                        "Cancel",
+                                        None,
+                                        None,
+                                        ButtonKind::Default,
+                                        true,
+                                        false,
+                                        |this, _, _, cx| {
+                                            this.pending_send_confirm = None;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            ),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -3138,30 +4065,16 @@ impl AnvilScribeApp {
                                     ButtonKind::Default,
                                     false,
                                     !has_transcript || self.workspace.workspace_locked(),
-                                    move |this, _, _, cx| {
-                                        match this.workspace.reencode_memo(
-                                            &out_mid_rerun,
-                                            &out_prof_rerun,
-                                            &out_target_rerun,
-                                            &out_steer_rerun,
-                                            unix_now_ms(),
-                                        ) {
-                                            Ok(new_out) => {
-                                                this.history_feedback = Some((
-                                                    out_mid_rerun.clone(),
-                                                    StatusTone::Success,
-                                                    format!("Added {}.", new_out.tab_label()),
-                                                ));
-                                            }
-                                            Err(b) => {
-                                                this.history_feedback = Some((
-                                                    out_mid_rerun.clone(),
-                                                    StatusTone::Warning,
-                                                    b.message().to_string(),
-                                                ));
-                                            }
-                                        }
-                                        cx.notify();
+                                    move |this, _, window, cx| {
+                                        this.request_rewrite_for_memo(
+                                            out_mid_rerun.clone(),
+                                            out_prof_rerun.clone(),
+                                            out_target_rerun.clone(),
+                                            out_steer_rerun.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
                                     },
                                     cx,
                                 ))
@@ -3174,14 +4087,54 @@ impl AnvilScribeApp {
                                     false,
                                     false,
                                     move |this, _, _, cx| {
-                                        this.workspace.delete_output(&out_mid, &out_id_del);
-                                        cx.notify();
+                                        this.delete_output_with_sync(&out_mid, &out_id_del, cx);
                                     },
                                     cx,
                                 )),
                         ),
                 )
             })
+            // 2b. Inline Unknown-Outcome Reconciliation banner for this History memo
+            .when_some(
+                self.workspace.unresolved_job_for(&memo_id).cloned(),
+                |drawer, job| {
+                    let rec_mid = job.memo_id.clone();
+                    let is_rec = self.reconciling_memo_id.as_deref() == Some(rec_mid.as_str());
+                    drawer.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(t.warn_border)
+                            .bg(t.bg)
+                            .child(
+                                div()
+                                    .text_size(rems(0.78))
+                                    .text_color(t.warn)
+                                    .child("Outcome unknown \u{2014} reconcile before running another rewrite on this memo."),
+                            )
+                            .child(self.button(
+                                format!("btn-hist-reconcile-{rec_mid}"),
+                                if is_rec { "Reconciling\u{2026}" } else { "Reconcile" },
+                                None,
+                                None,
+                                ButtonKind::Primary,
+                                true,
+                                is_rec,
+                                move |this, _, _, cx| {
+                                    this.reconcile_unresolved_job(rec_mid.clone(), cx);
+                                },
+                                cx,
+                            )),
+                    )
+                },
+            )
             // 3. Inline Re-encode / Add output bar (Profile + Model + Generate)
             .child(
                 div()
@@ -3229,31 +4182,16 @@ impl AnvilScribeApp {
                                 ButtonKind::Primary,
                                 true,
                                 !has_transcript || self.workspace.workspace_locked(),
-                                move |this, _, _, cx| {
-                                    this.open_menu = OpenMenu::None;
-                                    match this.workspace.reencode_memo(
-                                        &gen_memo_id,
-                                        &gen_prof_id,
-                                        &gen_target_id,
-                                        &gen_steering,
-                                        unix_now_ms(),
-                                    ) {
-                                        Ok(out) => {
-                                            this.history_feedback = Some((
-                                                gen_memo_id.clone(),
-                                                StatusTone::Success,
-                                                format!("Added {}.", out.tab_label()),
-                                            ));
-                                        }
-                                        Err(blocker) => {
-                                            this.history_feedback = Some((
-                                                gen_memo_id.clone(),
-                                                StatusTone::Warning,
-                                                blocker.message().to_string(),
-                                            ));
-                                        }
-                                    }
-                                    cx.notify();
+                                move |this, _, window, cx| {
+                                    this.request_rewrite_for_memo(
+                                        gen_memo_id.clone(),
+                                        gen_prof_id.clone(),
+                                        gen_target_id.clone(),
+                                        gen_steering.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
                                 },
                                 cx,
                             )),
@@ -3842,7 +4780,55 @@ impl AnvilScribeApp {
                                 false,
                                 move |this, _, _, cx| {
                                     if let Ok(dup) = this.workspace.duplicate_profile(&dup_id) {
-                                        this.selected_profile_detail_id = dup.id;
+                                        let local_id = dup.id.clone();
+                                        this.selected_profile_detail_id = local_id.clone();
+                                        if let Some((client, session_gen)) =
+                                            this.active_remote_client()
+                                        {
+                                            let label = dup.label;
+                                            let desc = dup.description;
+                                            let prompt = dup.prompt;
+                                            let target = dup.default_target;
+                                            cx.spawn(async move |weak, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        client.create_profile(
+                                                            &label,
+                                                            &desc,
+                                                            &prompt,
+                                                            target.as_deref(),
+                                                        )
+                                                    })
+                                                    .await;
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    if this.remote_session_gen != session_gen {
+                                                        return;
+                                                    }
+                                                    match res {
+                                                        Ok(remote_prof) => {
+                                                            this.workspace.rekey_custom_profile(
+                                                                &local_id,
+                                                                remote_prof.id.clone(),
+                                                            );
+                                                            if this.selected_profile_detail_id
+                                                                == local_id
+                                                            {
+                                                                this.selected_profile_detail_id =
+                                                                    remote_prof.id;
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            this.workspace.last_error = Some(
+                                                                err.user_message().to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        }
                                     }
                                     cx.notify();
                                 },
@@ -3869,9 +4855,7 @@ impl AnvilScribeApp {
                                     false,
                                     false,
                                     move |this, _, _, cx| {
-                                        let _ = this.workspace.delete_custom_profile(&del_id);
-                                        this.selected_profile_detail_id = "note".to_string();
-                                        cx.notify();
+                                        this.delete_profile_with_sync(&del_id, cx);
                                     },
                                     cx,
                                 ))
@@ -4131,11 +5115,8 @@ impl AnvilScribeApp {
                     app_default_label,
                     current_target.is_none(),
                     move |this, cx| {
-                        let _ = this
-                            .workspace
-                            .set_profile_default_target(&pid_default, None);
                         this.open_menu = OpenMenu::None;
-                        cx.notify();
+                        this.set_profile_target_with_sync(&pid_default, None, cx);
                     },
                     cx,
                 ));
@@ -4149,11 +5130,8 @@ impl AnvilScribeApp {
                         format!("{} ({})", tg.label, tg.model),
                         active,
                         move |this, cx| {
-                            let _ = this
-                                .workspace
-                                .set_profile_default_target(&pid_opt, Some(tid.clone()));
                             this.open_menu = OpenMenu::None;
-                            cx.notify();
+                            this.set_profile_target_with_sync(&pid_opt, Some(tid.clone()), cx);
                         },
                         cx,
                     ));
@@ -4497,7 +5475,16 @@ impl AnvilScribeApp {
 
     fn render_settings_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
-        let settings = &self.workspace.settings;
+        let conn = &self.workspace.connection_status;
+        let is_connecting = matches!(conn, RemoteConnectionStatus::Connecting { .. });
+        let is_connected = conn.is_connected();
+
+        let (conn_pill_label, conn_pill_tone) = match conn {
+            RemoteConnectionStatus::Offline => ("Offline", PillTone::Neutral),
+            RemoteConnectionStatus::Connecting { .. } => ("Connecting\u{2026}", PillTone::Brand),
+            RemoteConnectionStatus::Connected { .. } => ("Connected", PillTone::Brand),
+            RemoteConnectionStatus::Error { .. } => ("Connection error", PillTone::Warn),
+        };
 
         let shortcut_row = |keys: &'static str, desc: &'static str| {
             div()
@@ -4526,24 +5513,13 @@ impl AnvilScribeApp {
             .child(
                 self.settings_card(
                     "Anvil Scribe server",
-                    Some(self.pill(
-                        if settings.connection_mode == ConnectionMode::Scribe {
-                            "Configured (offline preview)"
-                        } else {
-                            "Offline"
-                        },
-                        if settings.connection_mode == ConnectionMode::Scribe {
-                            PillTone::Brand
-                        } else {
-                            PillTone::Neutral
-                        },
-                    )),
+                    Some(self.pill(conn_pill_label, conn_pill_tone)),
                 )
                 .child(
                     div()
                         .text_size(rems(0.84))
                         .text_color(t.muted)
-                        .child("Choose where Anvil Scribe connects. Phase 1 stays strictly offline with synthetic fixtures until live transport is explicitly enabled."),
+                        .child("Starts offline with synthetic fixtures. Switch to Anvil Scribe server and click Connect to sync targets, profiles, and memos over HTTPS or loopback HTTP."),
                 )
                 .child(
                     div()
@@ -4556,7 +5532,7 @@ impl AnvilScribeApp {
                             "Offline synthetic fixture",
                             None,
                             None,
-                            if self.draft_conn_mode == ConnectionMode::Offline {
+                            if self.draft_conn_mode == ConnectionMode::Offline && !is_connected {
                                 ButtonKind::Primary
                             } else {
                                 ButtonKind::Default
@@ -4564,8 +5540,7 @@ impl AnvilScribeApp {
                             true,
                             false,
                             |this, _, _, cx| {
-                                this.draft_conn_mode = ConnectionMode::Offline;
-                                cx.notify();
+                                this.disconnect_remote(cx);
                             },
                             cx,
                         ))
@@ -4574,13 +5549,13 @@ impl AnvilScribeApp {
                             "Anvil Scribe server",
                             None,
                             None,
-                            if self.draft_conn_mode == ConnectionMode::Scribe {
+                            if self.draft_conn_mode == ConnectionMode::Scribe || is_connected {
                                 ButtonKind::Primary
                             } else {
                                 ButtonKind::Default
                             },
                             true,
-                            false,
+                            is_connecting,
                             |this, _, _, cx| {
                                 this.draft_conn_mode = ConnectionMode::Scribe;
                                 cx.notify();
@@ -4589,24 +5564,68 @@ impl AnvilScribeApp {
                         )),
                 )
                 .child(self.form_field("Server URL", self.server_url_input.clone()))
+                .when_some(conn.connected_url().map(str::to_string), |card, url| {
+                    card.child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(rems(0.75))
+                            .text_color(t.good)
+                            .child(format!("\u{2713} Connected to {url}")),
+                    )
+                })
                 .child(
-                    div().flex().flex_row().child(self.button(
-                        "btn-save-endpoint",
-                        "Save endpoint",
-                        None,
-                        None,
-                        ButtonKind::Primary,
-                        true,
-                        false,
-                        |this, _, _, cx| {
-                            let url = this.server_url_input.read(cx).text().to_string();
-                            let _ = this
-                                .workspace
-                                .update_connection(this.draft_conn_mode, &url);
-                            cx.notify();
-                        },
-                        cx,
-                    )),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .when(!is_connected, |row| {
+                            row.child(self.button(
+                                "btn-connect-server",
+                                if is_connecting {
+                                    "Connecting\u{2026}"
+                                } else {
+                                    "Connect"
+                                },
+                                None,
+                                None,
+                                ButtonKind::Primary,
+                                true,
+                                is_connecting || self.workspace.workspace_locked(),
+                                |this, _, _, cx| {
+                                    this.connect_or_sync_remote(cx);
+                                },
+                                cx,
+                            ))
+                        })
+                        .when(is_connected, |row| {
+                            row.child(self.button(
+                                "btn-sync-now",
+                                "Sync now",
+                                Some(Icon::Refresh),
+                                None,
+                                ButtonKind::Primary,
+                                true,
+                                is_connecting || self.workspace.workspace_locked(),
+                                |this, _, _, cx| {
+                                    this.connect_or_sync_remote(cx);
+                                },
+                                cx,
+                            ))
+                            .child(self.button(
+                                "btn-disconnect-server",
+                                "Disconnect",
+                                None,
+                                None,
+                                ButtonKind::Default,
+                                true,
+                                false,
+                                |this, _, _, cx| {
+                                    this.disconnect_remote(cx);
+                                },
+                                cx,
+                            ))
+                        }),
                 ),
             )
             .child(
