@@ -24,8 +24,8 @@ use gpui::{
 
 use crate::core::{
     ConnectionMode, DEFAULT_SCALE_INDEX, FIXTURE_IDENTITY, FIXTURE_LIMITS, FREEFORM_PROFILE_ID,
-    ProfileInput, RouteMode, StatusTone, TEXT_SCALES, TargetInput, WorkspaceState, format_bytes,
-    format_relative_time,
+    MemoOrigin, ProfileInput, RewriteBlocker, RouteMode, StatusTone, TEXT_SCALES, TargetInput,
+    WorkspaceState, format_bytes, format_relative_time,
 };
 use crate::icons::{Icon, icon};
 use crate::share::{ShareOutcome, share_text};
@@ -203,7 +203,7 @@ impl AnvilScribeApp {
         let transcript_input = cx.new(|cx| {
             TextInput::new(
                 "transcript-input",
-                "Press Record, load sample WAV, or start typing\u{2026}",
+                "Start speaking or typing\u{2026}",
                 true,
                 7,
                 1.02,
@@ -214,7 +214,7 @@ impl AnvilScribeApp {
         let steering_input = cx.new(|cx| {
             TextInput::new(
                 "steering-input",
-                "Add one-off instructions (tone, audience, length)\u{2026}",
+                "Optional instructions (tone, audience, length)\u{2026}",
                 true,
                 2,
                 0.92,
@@ -1357,6 +1357,7 @@ impl AnvilScribeApp {
     fn render_source_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let memo = self.workspace.active_memo();
+        let show_origin_badge = memo.origin != MemoOrigin::DesktopTyped;
         let origin_label = memo.origin.label();
         let training_excluded = memo.is_training_excluded();
         let has_transcript = !memo.transcript.trim().is_empty();
@@ -1364,6 +1365,10 @@ impl AnvilScribeApp {
         let steering_bytes = self.workspace.active_effective_steering_bytes();
         let transcript_over = transcript_bytes > FIXTURE_LIMITS.transcript_bytes;
         let steering_over = steering_bytes > FIXTURE_LIMITS.steering_bytes;
+        let show_transcript_meter =
+            transcript_over || transcript_bytes * 4 >= FIXTURE_LIMITS.transcript_bytes * 3;
+        let show_steering_meter =
+            steering_over || steering_bytes * 4 >= FIXTURE_LIMITS.steering_bytes * 3;
 
         let blocker = self.workspace.rewrite_blocker();
         let is_recording = self.workspace.is_recording();
@@ -1374,28 +1379,25 @@ impl AnvilScribeApp {
             && !locked
             && self.workspace.candidate_transcript.is_none();
 
-        let (audio_icon, audio_tone, audio_text) = if is_recording {
-            (
-                "\u{25cf}",
-                StatusTone::Warning,
-                "Streaming live preview\u{2026}".to_string(),
-            )
+        let sample_status_text = if is_recording {
+            None
         } else {
-            match &self.workspace.sample_audio {
-                None => ("\u{24d8}", StatusTone::Info, "Ready to record or import WAV.".to_string()),
-                Some(audio) => {
-                    let secs = format!("{:.1}s", audio.duration_ms as f32 / 1000.0);
-                    if self.workspace.candidate_transcript.is_some() {
-                        (
-                            "\u{24d8}",
-                            StatusTone::Info,
-                            format!("WAV ready ({secs}). Review waiting transcript below."),
-                        )
-                    } else {
-                        ("\u{2713}", StatusTone::Success, format!("Sample WAV ready ({secs})."))
-                    }
+            self.workspace.sample_audio.as_ref().map(|audio| {
+                let secs = format!("{:.1}s", audio.duration_ms as f32 / 1000.0);
+                if self.workspace.candidate_transcript.is_some() {
+                    (
+                        "\u{24d8}",
+                        StatusTone::Info,
+                        format!("WAV ready ({secs}). Review transcript below."),
+                    )
+                } else {
+                    (
+                        "\u{2713}",
+                        StatusTone::Success,
+                        format!("Sample WAV ready ({secs})."),
+                    )
                 }
-            }
+            })
         };
 
         let active_profile = self.workspace.find_profile(&memo.selected_profile_id);
@@ -1408,6 +1410,16 @@ impl AnvilScribeApp {
         let compose_target = self.workspace.compose_target();
         let model_label = format!("{} ({})", compose_target.label, compose_target.model);
 
+        let show_status_line = self.workspace.pending_rewrite.is_some()
+            || self.workspace.status_notice.is_some()
+            || matches!(
+                blocker,
+                Some(
+                    RewriteBlocker::TranscriptTooLarge
+                        | RewriteBlocker::SteeringTooLarge
+                        | RewriteBlocker::MemoNotFound
+                )
+            );
         let (status_icon, status_tone, status_text) = self.workspace.source_status();
 
         div()
@@ -1417,7 +1429,7 @@ impl AnvilScribeApp {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .gap(px(9.0))
+            .gap(px(10.0))
             .p(px(15.0))
             .rounded(px(14.0))
             .border_1()
@@ -1433,7 +1445,7 @@ impl AnvilScribeApp {
                     .h(px(1.0))
                     .bg(t.glass_specular),
             )
-            // Pane header: Source + Origin + REC badge (when active) + NewMemo icon (NO Delete here!)
+            // Unified Source header: title (+ non-default origin) on left; capture icons + New memo on right
             .child(
                 div()
                     .flex()
@@ -1458,7 +1470,9 @@ impl AnvilScribeApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Source"),
                             )
-                            .child(self.pill(origin_label, PillTone::Neutral))
+                            .when(show_origin_badge, |d| {
+                                d.child(self.pill(origin_label, PillTone::Neutral))
+                            })
                             .when(training_excluded, |d| {
                                 d.child(self.pill("Eval & training excluded", PillTone::Warn))
                             }),
@@ -1470,52 +1484,11 @@ impl AnvilScribeApp {
                             .flex_shrink_0()
                             .items_center()
                             .gap(px(6.0))
-                            .when(is_recording, |row| row.child(self.render_recording_badge()))
-                            .child(self.icon_button(
-                                "btn-compose-new",
-                                Icon::NewMemo,
-                                "New memo",
-                                None,
-                                ButtonKind::Default,
-                                false,
-                                locked,
-                                |this, _, _, cx| {
-                                    this.open_menu = OpenMenu::None;
-                                    this.workspace.clear_compose(unix_now_ms());
-                                    this.sync_active_memo_to_inputs(cx);
-                                    this.page_feedback = None;
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
-                    ),
-            )
-            // Compact Capture bar: Mic/Stop + Upload WAV + Transcribe Waveform icons
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if is_recording { t.bad } else { t.border })
-                    .bg(if is_recording { t.bad_tint } else { t.raised })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
                             .when(!is_recording, |row| {
                                 row.child(self.icon_button(
                                     "btn-record-start",
                                     Icon::Mic,
-                                    "Record live transcript (synthetic preview)",
+                                    "Record live transcript",
                                     None,
                                     ButtonKind::Default,
                                     false,
@@ -1538,19 +1511,40 @@ impl AnvilScribeApp {
                                     },
                                     cx,
                                 ))
+                                .when(has_sample, |r| {
+                                    r.child(self.icon_button(
+                                        "btn-transcribe",
+                                        Icon::Waveform,
+                                        "Transcribe audio",
+                                        None,
+                                        ButtonKind::Default,
+                                        false,
+                                        !can_transcribe,
+                                        |this, _, _, cx| {
+                                            this.open_menu = OpenMenu::None;
+                                            if this.workspace.transcribe_sample_audio(unix_now_ms())
+                                            {
+                                                this.sync_active_memo_to_inputs(cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                })
+                                .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(t.border))
                                 .child(self.icon_button(
-                                    "btn-transcribe",
-                                    Icon::Waveform,
-                                    "Transcribe audio",
+                                    "btn-compose-new",
+                                    Icon::NewMemo,
+                                    "New memo",
                                     None,
                                     ButtonKind::Default,
                                     false,
-                                    !can_transcribe,
+                                    locked,
                                     |this, _, _, cx| {
                                         this.open_menu = OpenMenu::None;
-                                        if this.workspace.transcribe_sample_audio(unix_now_ms()) {
-                                            this.sync_active_memo_to_inputs(cx);
-                                        }
+                                        this.workspace.clear_compose(unix_now_ms());
+                                        this.sync_active_memo_to_inputs(cx);
+                                        this.page_feedback = None;
                                         cx.notify();
                                     },
                                     cx,
@@ -1580,18 +1574,26 @@ impl AnvilScribeApp {
                                     cx,
                                 ))
                             }),
-                    )
-                    .child(
-                        div()
-                            .text_size(rems(0.75))
-                            .text_color(if is_recording {
-                                t.bad
-                            } else {
-                                self.status_color(audio_tone)
-                            })
-                            .child(format!("{audio_icon} {audio_text}")),
                     ),
             )
+            // Optional audio-ready strip (only rendered when sample WAV is attached)
+            .when_some(sample_status_text, |pane, (icon, tone, text)| {
+                pane.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.raised)
+                        .text_size(rems(0.75))
+                        .text_color(self.status_color(tone))
+                        .child(format!("{icon} {text}")),
+                )
+            })
             // Candidate transcript review card
             .when_some(self.workspace.candidate_transcript.clone(), |d, cand| {
                 d.child(
@@ -1685,7 +1687,7 @@ impl AnvilScribeApp {
                         d.child(div().text_size(rems(0.74)).text_color(t.muted).child(desc))
                     }),
             )
-            // Transcript header: label + icon-only Copy & Share + UTF-8 byte meter
+            // Transcript header: label + Copy/Share icons (shown once text exists) + byte meter (only near/over limit)
             .child(
                 div()
                     .flex()
@@ -1706,97 +1708,81 @@ impl AnvilScribeApp {
                                     .text_color(t.text)
                                     .child("Transcript"),
                             )
-                            .child(self.icon_button(
-                                "btn-copy-transcript",
-                                if self.is_copied_flash("compose-transcript") {
-                                    Icon::Check
-                                } else {
-                                    Icon::Copy
-                                },
-                                "Copy transcript",
-                                None,
-                                ButtonKind::Subtle,
-                                self.is_copied_flash("compose-transcript"),
-                                !has_transcript,
-                                |this, _, _, cx| {
-                                    let text = this.workspace.active_memo().transcript.clone();
-                                    this.copy_text_to_clipboard(text, cx);
-                                    this.workspace.status_notice = Some((
-                                        StatusTone::Success,
-                                        "Transcript copied to clipboard.".to_string(),
-                                    ));
-                                    this.flash_copied("compose-transcript", cx);
-                                },
-                                cx,
-                            ))
-                            .child(self.icon_button(
-                                "btn-share-transcript",
-                                Icon::Share,
-                                "Share transcript",
-                                None,
-                                ButtonKind::Subtle,
-                                false,
-                                !has_transcript,
-                                |this, event, window, cx| {
-                                    let text = this.workspace.active_memo().transcript.clone();
-                                    let feedback = this.handle_share(&text, event, window, cx);
-                                    this.workspace.status_notice = Some(feedback);
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(rems(0.73))
-                            .font_weight(if transcript_over {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::MEDIUM
+                            .when(is_recording, |row| {
+                                row.child(self.pill("Listening\u{2026}", PillTone::Warn))
                             })
-                            .text_color(if transcript_over { t.bad } else { t.muted })
-                            .child(format!(
-                                "{} / {} B",
-                                format_bytes(transcript_bytes),
-                                format_bytes(FIXTURE_LIMITS.transcript_bytes)
-                            )),
-                    ),
-            )
-            // Active recording live-listening banner right above Transcript box
-            .when(is_recording, |pane| {
-                pane.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(t.bad)
-                        .bg(t.bad_tint)
-                        .child(
+                            .when(has_transcript && !is_recording, |row| {
+                                row.child(self.icon_button(
+                                    "btn-copy-transcript",
+                                    if self.is_copied_flash("compose-transcript") {
+                                        Icon::Check
+                                    } else {
+                                        Icon::Copy
+                                    },
+                                    "Copy transcript",
+                                    None,
+                                    ButtonKind::Subtle,
+                                    self.is_copied_flash("compose-transcript"),
+                                    false,
+                                    |this, _, _, cx| {
+                                        let text = this.workspace.active_memo().transcript.clone();
+                                        this.copy_text_to_clipboard(text, cx);
+                                        this.workspace.status_notice = Some((
+                                            StatusTone::Success,
+                                            "Transcript copied to clipboard.".to_string(),
+                                        ));
+                                        this.flash_copied("compose-transcript", cx);
+                                    },
+                                    cx,
+                                ))
+                                .child(self.icon_button(
+                                    "btn-share-transcript",
+                                    Icon::Share,
+                                    "Share transcript",
+                                    None,
+                                    ButtonKind::Subtle,
+                                    false,
+                                    false,
+                                    |this, event, window, cx| {
+                                        let text = this.workspace.active_memo().transcript.clone();
+                                        let feedback =
+                                            this.handle_share(&text, event, window, cx);
+                                        this.workspace.status_notice = Some(feedback);
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .when(show_transcript_meter, |row| {
+                        row.child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(rems(0.72))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.bad)
-                                .child("Listening \u{2014} live transcript (synthetic preview)"),
-                        ),
-                )
-            })
+                                .text_size(rems(0.73))
+                                .font_weight(if transcript_over {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if transcript_over { t.bad } else { t.muted })
+                                .child(format!(
+                                    "{} / {} B",
+                                    format_bytes(transcript_bytes),
+                                    format_bytes(FIXTURE_LIMITS.transcript_bytes)
+                                )),
+                        )
+                    }),
+            )
             // Multi-line Transcript editor (gets red active-recording border when recording)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h(px(110.0))
+                    .min_h(px(120.0))
                     .child(self.transcript_input.clone()),
             )
-            // Steering label + live UTF-8 byte meter
+            // Steering label + byte meter (only near/over limit)
             .child(
                 div()
                     .flex()
@@ -1808,24 +1794,26 @@ impl AnvilScribeApp {
                             .text_size(rems(0.85))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text)
-                            .child("Steering (optional)"),
+                            .child("Steering"),
                     )
-                    .child(
-                        div()
-                            .font_family(mono_font_family())
-                            .text_size(rems(0.73))
-                            .font_weight(if steering_over {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if steering_over { t.bad } else { t.muted })
-                            .child(format!(
-                                "{} / {} B",
-                                format_bytes(steering_bytes),
-                                format_bytes(FIXTURE_LIMITS.steering_bytes)
-                            )),
-                    ),
+                    .when(show_steering_meter, |row| {
+                        row.child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(rems(0.73))
+                                .font_weight(if steering_over {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if steering_over { t.bad } else { t.muted })
+                                .child(format!(
+                                    "{} / {} B",
+                                    format_bytes(steering_bytes),
+                                    format_bytes(FIXTURE_LIMITS.steering_bytes)
+                                )),
+                        )
+                    }),
             )
             // Editable Steering input
             .child(
@@ -1835,7 +1823,7 @@ impl AnvilScribeApp {
                     .max_h(px(72.0))
                     .child(self.steering_input.clone()),
             )
-            // Rewrite + Cancel CTA row
+            // Rewrite CTA (+ Cancel only while active)
             .child(
                 div()
                     .flex()
@@ -1855,40 +1843,36 @@ impl AnvilScribeApp {
                         },
                         cx,
                     ))
-                    .child(self.button(
-                        "btn-cancel",
-                        "Cancel",
-                        None,
-                        None,
-                        ButtonKind::Default,
-                        false,
-                        !can_cancel,
-                        |this, _, _, cx| {
-                            if this.workspace.is_recording() {
-                                this.cancel_live_recording(cx);
-                            } else {
+                    .when(can_cancel && !is_recording, |row| {
+                        row.child(self.button(
+                            "btn-cancel",
+                            "Cancel",
+                            None,
+                            None,
+                            ButtonKind::Default,
+                            false,
+                            false,
+                            |this, _, _, cx| {
                                 this.workspace.cancel_rewrite();
                                 cx.notify();
-                            }
-                        },
-                        cx,
-                    )),
-            )
-            // Live status line
-            .child(
-                div()
-                    .text_size(rems(0.78))
-                    .font_weight(if status_tone == StatusTone::Warning {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
+                            },
+                            cx,
+                        ))
                     })
-                    .text_color(if is_recording {
-                        t.bad
-                    } else {
-                        self.status_color(status_tone)
-                    })
-                    .child(format!("{status_icon} {status_text}")),
+                    .when(show_status_line, |row| {
+                        row.child(
+                            div()
+                                .ml(px(4.0))
+                                .text_size(rems(0.78))
+                                .font_weight(if status_tone == StatusTone::Warning {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(self.status_color(status_tone))
+                                .child(format!("{status_icon} {status_text}")),
+                        )
+                    }),
             )
     }
 
@@ -2318,46 +2302,34 @@ impl AnvilScribeApp {
                                     .flex_1()
                                     .min_w_0()
                                     .min_h_0()
-                                    // Minimal top notebook metadata margin strip
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .px(px(18.0))
-                                            .py(px(10.0))
-                                            .border_b_1()
-                                            .border_color(t.nb_rule)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .font_family(mono_font_family())
-                                                            .text_size(rems(0.73))
-                                                            .text_color(t.muted)
-                                                            .child(model_line),
-                                                    )
-                                                    .when_some(
-                                                        selected_output
-                                                            .as_ref()
-                                                            .map(|o| o.target_model.clone()),
-                                                        |row, tmodel| {
-                                                            row.child(
-                                                                self.pill(tmodel, PillTone::Neutral),
-                                                            )
-                                                        },
-                                                    ),
-                                            )
-                                            .when(is_stale, |row| {
-                                                row.child(self.pill("Edited since run", PillTone::Warn))
-                                            }),
-                                    )
+                                    // Minimal top notebook metadata margin strip (only shown once a page exists)
+                                    .when(has_page, |sheet| {
+                                        sheet.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .px(px(18.0))
+                                                .py(px(9.0))
+                                                .border_b_1()
+                                                .border_color(t.nb_rule)
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font_family())
+                                                        .text_size(rems(0.73))
+                                                        .text_color(t.muted)
+                                                        .child(model_line),
+                                                )
+                                                .when(is_stale, |row| {
+                                                    row.child(self.pill(
+                                                        "Edited since run",
+                                                        PillTone::Warn,
+                                                    ))
+                                                }),
+                                        )
+                                    })
                                     // Scrollable ruled paper body
                                     .child(
                                         div()
@@ -2424,111 +2396,117 @@ impl AnvilScribeApp {
                                                     }),
                                             ),
                                     )
-                                    // Bottom notebook page icon bar: Copy (⌘⇧C), Share, Re-run, Delete page
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .px(px(16.0))
-                                            .py(px(9.0))
-                                            .border_t_1()
-                                            .border_color(t.nb_rule)
-                                            .bg(t.nb_sheet)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(self.icon_button(
-                                                        "btn-page-copy",
-                                                        if self.is_copied_flash("notebook-page") {
-                                                            Icon::Check
-                                                        } else {
-                                                            Icon::Copy
-                                                        },
-                                                        "Copy (\u{2318}\u{21e7}C)",
-                                                        Some("\u{2318}\u{21e7}C"),
-                                                        ButtonKind::Primary,
-                                                        false,
-                                                        !has_page,
-                                                        |this, _, _, cx| {
-                                                            this.copy_active_notebook_page(cx);
-                                                        },
-                                                        cx,
-                                                    ))
-                                                    .child(self.icon_button(
-                                                        "btn-page-share",
-                                                        Icon::Share,
-                                                        "Share",
-                                                        None,
-                                                        ButtonKind::Default,
-                                                        false,
-                                                        !has_page,
-                                                        |this, event, window, cx| {
-                                                            if let Some(out) = this
-                                                                .workspace
-                                                                .active_memo()
-                                                                .active_output()
-                                                                .cloned()
-                                                            {
-                                                                let (tone, msg) = this.handle_share(
-                                                                    &out.text, event, window, cx,
-                                                                );
-                                                                this.page_feedback =
-                                                                    Some((out.id, tone, msg));
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                        cx,
-                                                    ))
-                                                    .child(self.icon_button(
-                                                        "btn-page-rerun",
-                                                        Icon::Refresh,
-                                                        "Re-run / Redraft",
-                                                        None,
-                                                        ButtonKind::Default,
-                                                        false,
-                                                        !can_rerun,
-                                                        |this, _, window, cx| {
-                                                            this.trigger_rewrite(window, cx);
-                                                        },
-                                                        cx,
-                                                    ))
-                                                    .child(self.icon_button(
-                                                        "btn-page-delete",
-                                                        Icon::Trash,
-                                                        "Delete output page",
-                                                        None,
-                                                        ButtonKind::Subtle,
-                                                        false,
-                                                        !has_page,
-                                                        move |this, _, _, cx| {
-                                                            if let Some(out_id) =
-                                                                active_out_id.clone()
-                                                            {
-                                                                this.workspace
-                                                                    .delete_output(&memo_id, &out_id);
-                                                                this.page_feedback = None;
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                        cx,
-                                                    )),
-                                            )
-                                            .when_some(feedback, |bar, (tone, msg)| {
-                                                bar.child(
+                                    // Bottom notebook page icon bar (only shown once a page exists)
+                                    .when(has_page, |sheet| {
+                                        sheet.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .px(px(16.0))
+                                                .py(px(9.0))
+                                                .border_t_1()
+                                                .border_color(t.nb_rule)
+                                                .bg(t.nb_sheet)
+                                                .child(
                                                     div()
-                                                        .text_size(rems(0.75))
-                                                        .text_color(self.status_color(tone))
-                                                        .child(msg),
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(self.icon_button(
+                                                            "btn-page-copy",
+                                                            if self.is_copied_flash("notebook-page")
+                                                            {
+                                                                Icon::Check
+                                                            } else {
+                                                                Icon::Copy
+                                                            },
+                                                            "Copy (\u{2318}\u{21e7}C)",
+                                                            Some("\u{2318}\u{21e7}C"),
+                                                            ButtonKind::Primary,
+                                                            false,
+                                                            false,
+                                                            |this, _, _, cx| {
+                                                                this.copy_active_notebook_page(cx);
+                                                            },
+                                                            cx,
+                                                        ))
+                                                        .child(self.icon_button(
+                                                            "btn-page-share",
+                                                            Icon::Share,
+                                                            "Share",
+                                                            None,
+                                                            ButtonKind::Default,
+                                                            false,
+                                                            false,
+                                                            |this, event, window, cx| {
+                                                                if let Some(out) = this
+                                                                    .workspace
+                                                                    .active_memo()
+                                                                    .active_output()
+                                                                    .cloned()
+                                                                {
+                                                                    let (tone, msg) = this
+                                                                        .handle_share(
+                                                                            &out.text, event,
+                                                                            window, cx,
+                                                                        );
+                                                                    this.page_feedback =
+                                                                        Some((out.id, tone, msg));
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                            cx,
+                                                        ))
+                                                        .child(self.icon_button(
+                                                            "btn-page-rerun",
+                                                            Icon::Refresh,
+                                                            "Re-run / Redraft",
+                                                            None,
+                                                            ButtonKind::Default,
+                                                            false,
+                                                            !can_rerun,
+                                                            |this, _, window, cx| {
+                                                                this.trigger_rewrite(window, cx);
+                                                            },
+                                                            cx,
+                                                        ))
+                                                        .child(self.icon_button(
+                                                            "btn-page-delete",
+                                                            Icon::Trash,
+                                                            "Delete output page",
+                                                            None,
+                                                            ButtonKind::Subtle,
+                                                            false,
+                                                            false,
+                                                            move |this, _, _, cx| {
+                                                                if let Some(out_id) =
+                                                                    active_out_id.clone()
+                                                                {
+                                                                    this.workspace.delete_output(
+                                                                        &memo_id, &out_id,
+                                                                    );
+                                                                    this.page_feedback = None;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                            cx,
+                                                        )),
                                                 )
-                                            }),
-                                    ),
+                                                .when_some(feedback, |bar, (tone, msg)| {
+                                                    bar.child(
+                                                        div()
+                                                            .text_size(rems(0.75))
+                                                            .text_color(self.status_color(tone))
+                                                            .child(msg),
+                                                    )
+                                                }),
+                                        )
+                                    }),
                             ),
                     ),
             )
