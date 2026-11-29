@@ -69,8 +69,8 @@ ALLOWED_ROOT_FILES = {
     'LICENSE', 'PUBLIC_BOUNDARY.md', 'README.md',
 }
 ALLOWED_FILES = {
-    'tools/check_public_boundary.py', 'tools/check_repository.py', 'tools/install_hooks.sh',
-    'tests/test_repository_guard.py',
+    'tools/bundle_macos.sh', 'tools/check_public_boundary.py', 'tools/check_repository.py',
+    'tools/install_hooks.sh', 'tests/test_repository_guard.py',
 }
 ALLOWED_PREFIXES = ('src/', 'tests/', '.github/workflows/', '.githooks/')
 # Source and tests hold code only.
