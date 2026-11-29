@@ -1,0 +1,2186 @@
+//! Pure Anvil Scribe domain and workspace state engine.
+//!
+//! Contains only deterministic in-memory contracts, workspace state transitions,
+//! per-profile default model resolution, profile/steering composition,
+//! provenance enforcement, UTF-8 byte bounds, individual output management,
+//! History re-encoding, and the offline synthetic fixture provider (`fixture-v1`).
+//! Performs zero filesystem, network, or UI I/O.
+
+use std::collections::{HashMap, HashSet};
+
+/// Selected profile ID when no preset is active and steering is sent verbatim.
+pub const FREEFORM_PROFILE_ID: &str = "freeform";
+
+/// Default Anvil Serving model target ID.
+pub const DEFAULT_TARGET_ID: &str = "voice";
+
+/// Deterministic offline synthetic fixture rewrite identity.
+pub const FIXTURE_IDENTITY: &str = "fixture-v1";
+
+/// Deterministic offline synthetic fixture transcription identity.
+pub const FIXTURE_TRANSCRIBE_IDENTITY: &str = "fixture-asr-v1";
+
+/// What the offline synthetic fixture transcriber returns for valid sample audio.
+pub const FIXTURE_TRANSCRIPT: &str = "Meet at noon.";
+
+/// Maximum custom profiles held in a workspace, matching the Scribe server cap.
+pub const MAX_CUSTOM_PROFILES: usize = 64;
+
+/// Maximum custom model targets held in a workspace session.
+pub const MAX_CUSTOM_TARGETS: usize = 16;
+
+/// Maximum in-session memos kept in memory while offline.
+pub const MAX_SESSION_MEMOS: usize = 64;
+
+/// Supported display text scales (87.5% through 200%).
+pub const TEXT_SCALES: [f32; 7] = [0.875, 1.0, 1.125, 1.25, 1.5, 1.75, 2.0];
+
+/// Index of 100% scale inside [`TEXT_SCALES`].
+pub const DEFAULT_SCALE_INDEX: usize = 1;
+
+/// Per-route UTF-8 byte limits enforced before dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteLimits {
+    pub transcript_bytes: usize,
+    pub steering_bytes: usize,
+    pub draft_bytes: usize,
+}
+
+/// Engineering defaults for the offline synthetic fixture route.
+pub const FIXTURE_LIMITS: RouteLimits = RouteLimits {
+    transcript_bytes: 16 * 1024,
+    steering_bytes: 2 * 1024,
+    draft_bytes: 24 * 1024,
+};
+
+/// How a memo entered the workspace. Glasses memos are permanently non-training.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum MemoOrigin {
+    DesktopTyped,
+    DesktopMic,
+    DesktopImport,
+    Glasses,
+}
+
+impl MemoOrigin {
+    /// Human-readable origin badge label shown in Compose and History.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DesktopTyped => "Typed",
+            Self::DesktopMic => "Mic",
+            Self::DesktopImport => "WAV",
+            Self::Glasses => "Glasses",
+        }
+    }
+
+    /// Fail-closed policy derivation: glasses memos are always excluded by device terms.
+    pub fn training_policy(self) -> TrainingPolicy {
+        match self {
+            Self::Glasses => TrainingPolicy::ExcludedDeviceTerms,
+            Self::DesktopTyped | Self::DesktopMic | Self::DesktopImport => {
+                TrainingPolicy::NonTrainingDefault
+            }
+        }
+    }
+}
+
+/// Training and evaluation boundary attached to every memo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrainingPolicy {
+    ExcludedDeviceTerms,
+    NonTrainingDefault,
+}
+
+/// Processing mode shown on the identity line. Fixture output is always labelled synthetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum RouteMode {
+    Fixture,
+    Base,
+    Personalized,
+}
+
+impl RouteMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fixture => "Synthetic fixture",
+            Self::Base => "Base model",
+            Self::Personalized => "Personalized model",
+        }
+    }
+
+    pub fn format_model_identity(self, identity: &str) -> String {
+        match self {
+            Self::Fixture => format!("Model: {identity} (synthetic)"),
+            Self::Base | Self::Personalized => format!("Model: {identity}"),
+        }
+    }
+}
+
+/// Connection mode configured in Settings. Phase 1 keeps all network I/O off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionMode {
+    Offline,
+    Scribe,
+}
+
+/// Provider kind for a selectable rewrite model target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelProvider {
+    AnvilServing,
+    Custom,
+}
+
+/// One selectable rewrite model target (Anvil Serving alias or custom provider).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelTarget {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    /// Exact alias or model identifier, e.g. `"llm.voice"`, `"llm.primary"`, `"llm.secondary"`.
+    pub model: String,
+    pub provider: ModelProvider,
+    pub endpoint_url: String,
+    /// Non-secret credential reference label (e.g. `"keychain:my-provider"`). Raw secrets are rejected.
+    pub credential_ref: String,
+    pub builtin: bool,
+}
+
+/// Input payload for creating a custom model target.
+#[derive(Clone, Debug, Default)]
+pub struct TargetInput {
+    pub label: String,
+    pub detail: String,
+    pub model: String,
+    pub endpoint_url: String,
+    pub credential_ref: String,
+}
+
+/// Validates a non-secret credential reference label (such as `"keychain:my-provider"`).
+///
+/// Rejects raw token/key prefixes (`sk-`, `gho_`, `ghp_`, `Bearer `, etc.) and whitespace-only
+/// secrets so credentials are never typed or stored in application state.
+pub fn validate_credential_ref(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().count() > 96 {
+        return Err("Keep credential reference labels under 96 characters.");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let forbidden_prefixes = [
+        "sk-",
+        "gho_",
+        "ghp_",
+        "ghu_",
+        "ghs_",
+        "bearer ",
+        "xoxb-",
+        "xoxp-",
+        "aiza",
+        "akia",
+    ];
+    if forbidden_prefixes.iter().any(|p| lower.starts_with(p))
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(
+            "Enter a non-secret reference label (e.g. keychain:my-provider), never a raw API key or Bearer token.",
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Session-local Anvil Scribe connection & target preferences.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScribeSettings {
+    pub connection_mode: ConnectionMode,
+    pub server_url: String,
+    /// App-level default model target ID used when a profile has no custom `default_target`.
+    pub default_target_id: String,
+    pub custom_targets: Vec<ModelTarget>,
+}
+
+impl Default for ScribeSettings {
+    fn default() -> Self {
+        Self {
+            connection_mode: ConnectionMode::Offline,
+            server_url: String::new(),
+            default_target_id: DEFAULT_TARGET_ID.to_string(),
+            custom_targets: Vec::new(),
+        }
+    }
+}
+
+/// One read-only built-in or user-authored rewrite profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScribeProfile {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub prompt: String,
+    pub builtin: bool,
+    /// Optional preferred model target ID for this profile (`None` inherits app default).
+    pub default_target: Option<String>,
+}
+
+/// Input payload for creating a custom profile.
+#[derive(Clone, Debug, Default)]
+pub struct ProfileInput {
+    pub id: Option<String>,
+    pub label: String,
+    pub description: String,
+    pub prompt: String,
+    pub default_target: Option<String>,
+}
+
+const SHARED_RULES: &str = "Output only the rewritten text, with no preamble or commentary. Keep the speaker\u{2019}s meaning, \
+facts, names and numbers exactly. Do not invent details. The input is a speech-to-text \
+transcript, so fix obvious recognition errors from context.";
+
+/// Eight read-only built-in Anvil Scribe profiles matching the Scribe server catalog.
+pub fn builtin_profiles() -> Vec<ScribeProfile> {
+    vec![
+        ScribeProfile {
+            id: "note".into(),
+            label: "Clean note".into(),
+            description: "Filler removed, punctuation fixed, meaning unchanged.".into(),
+            prompt: format!(
+                "Clean up the transcript into a readable note: remove filler words and false starts, fix punctuation \
+                 and paragraph breaks, and keep the speaker\u{2019}s exact wording and tone. {SHARED_RULES}"
+            ),
+            builtin: true,
+            default_target: None,
+        },
+        ScribeProfile {
+            id: "email".into(),
+            label: "Email".into(),
+            description: "A polished email in your voice.".into(),
+            prompt: format!(
+                "Rewrite the transcript as a clear, friendly professional email. Use exactly this layout:\n\
+                 Subject: <short subject>\n\n<greeting>\n\n<body in short paragraphs>\n\n<sign-off>\n\n\
+                 The greeting is \u{201c}Hi <name>,\u{201d} only when the speaker names the recipient; otherwise it is \u{201c}Hi,\u{201d}. \
+                 The sign-off is one line: \u{201c}Thanks,\u{201d} if the speaker thanked the recipient, otherwise \u{201c}Best,\u{201d}. \
+                 Nothing comes after the sign-off: no name, team, signature or placeholder. {SHARED_RULES}"
+            ),
+            builtin: true,
+            default_target: None,
+        },
+        ScribeProfile {
+            id: "message".into(),
+            label: "Message".into(),
+            description: "A short, ready-to-send message.".into(),
+            prompt: format!(
+                "Rewrite the transcript as a concise, natural message ready to send in chat or SMS. \
+                 Keep it brief, direct and conversational without adding greetings or sign-offs that were not spoken. {SHARED_RULES}"
+            ),
+            builtin: true,
+            default_target: None,
+        },
+        ScribeProfile {
+            id: "technical-doc".into(),
+            label: "Technical doc".into(),
+            description: "A structured technical write-up.".into(),
+            prompt: format!(
+                "Rewrite the transcript as a structured technical document in Markdown: a title, a short overview, then \
+                 sections with headings, numbered steps where there is a procedure, and code identifiers in backticks \
+                 exactly as said. {SHARED_RULES}"
+            ),
+            builtin: true,
+            default_target: None,
+        },
+        ScribeProfile {
+            id: "minutes".into(),
+            label: "Meeting minutes".into(),
+            description: "Decisions, discussion and next steps.".into(),
+            prompt: format!(
+                "Turn the transcript into concise meeting minutes with headings for Summary, Key decisions, \
+                 Discussion points and Next steps. Omit any heading that has no content in the transcript. {SHARED_RULES}"
+            ),
+            builtin: true,
+            default_target: None,
+        },
+        ScribeProfile {
+            id: "tasks".into(),
+            label: "Task list".into(),
+            description: "Action items as a checklist.".into(),
+            prompt: format!(
+                "Extract every concrete task from the transcript as a Markdown checklist. Start every line with \
+                 \u{201c}- [ ] \u{201d} followed by the task, imperative and concise. {SHARED_RULES}"
+            ),
+            builtin: true,
+            default_target: None,
+        },
+        ScribeProfile {
+            id: "clarify".into(),
+            label: "Say it better".into(),
+            description: "A clearer, tighter version of what you meant.".into(),
+            prompt: format!(
+                "Rewrite the transcript to say the same thing more clearly and concisely, in the first person, keeping \
+                 the tone. {SHARED_RULES}"
+            ),
+            builtin: true,
+            default_target: None,
+        },
+        ScribeProfile {
+            id: "summary".into(),
+            label: "Summary".into(),
+            description: "A two- or three-sentence TL;DR.".into(),
+            prompt: format!("Summarise the transcript in two or three sentences. {SHARED_RULES}"),
+            builtin: true,
+            default_target: None,
+        },
+    ]
+}
+
+/// Built-in Anvil Serving rewrite targets matching Scribe's router aliases.
+pub fn builtin_targets() -> Vec<ModelTarget> {
+    vec![
+        ModelTarget {
+            id: "voice".into(),
+            label: "Voice LLM".into(),
+            detail: "Fast instruct model on Anvil Serving".into(),
+            model: "llm.voice".into(),
+            provider: ModelProvider::AnvilServing,
+            endpoint_url: String::new(),
+            credential_ref: String::new(),
+            builtin: true,
+        },
+        ModelTarget {
+            id: "primary".into(),
+            label: "Primary".into(),
+            detail: "Largest local model on Anvil Serving".into(),
+            model: "llm.primary".into(),
+            provider: ModelProvider::AnvilServing,
+            endpoint_url: String::new(),
+            credential_ref: String::new(),
+            builtin: true,
+        },
+        ModelTarget {
+            id: "secondary".into(),
+            label: "Secondary".into(),
+            detail: "Secondary local model on Anvil Serving".into(),
+            model: "llm.secondary".into(),
+            provider: ModelProvider::AnvilServing,
+            endpoint_url: String::new(),
+            credential_ref: String::new(),
+            builtin: true,
+        },
+    ]
+}
+
+pub fn is_builtin_profile_id(id: &str) -> bool {
+    matches!(
+        id,
+        "note" | "email" | "message" | "technical-doc" | "minutes" | "tasks" | "clarify" | "summary"
+    )
+}
+
+pub fn is_builtin_target_id(id: &str) -> bool {
+    matches!(id, "voice" | "primary" | "secondary")
+}
+
+/// Validates a Scribe profile/target slug (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+pub fn is_valid_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Turns a display label into a valid Scribe profile slug, or `"custom-profile"`.
+pub fn slugify_profile_label(label: &str) -> String {
+    let lower = label.trim().to_ascii_lowercase();
+    let mut cleaned = String::new();
+    let mut prev_hyphen = false;
+
+    for ch in lower.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' {
+            cleaned.push(ch);
+            prev_hyphen = false;
+        } else if ch == '-' || !cleaned.is_empty() {
+            if !prev_hyphen {
+                cleaned.push('-');
+                prev_hyphen = true;
+            }
+        }
+    }
+
+    let trimmed = cleaned
+        .trim_start_matches(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
+        .trim_end_matches(['-', '_']);
+
+    let truncated: String = trimmed.chars().take(32).collect();
+    let final_slug = truncated.trim_end_matches(['-', '_']).to_string();
+
+    if is_valid_slug(&final_slug) {
+        final_slug
+    } else {
+        "custom-profile".to_string()
+    }
+}
+
+/// Checks whether a string is a valid `http://` or `https://` URL with a non-empty host.
+pub fn is_valid_http_url(value: &str) -> bool {
+    let trimmed = value.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_part.split(':').next().unwrap_or("");
+    !host.is_empty()
+}
+
+/// Composes the effective steering string sent to a rewrite route.
+///
+/// In freeform mode (`profile.is_none()`), steering is returned verbatim.
+pub fn compose_rewrite_steering(profile: Option<&ScribeProfile>, freeform_steering: &str) -> String {
+    let Some(profile) = profile else {
+        return freeform_steering.to_string();
+    };
+    let extra = freeform_steering.trim();
+    if extra.is_empty() {
+        profile.prompt.clone()
+    } else {
+        format!("{}\n\nAdditional steering:\n{}", profile.prompt, extra)
+    }
+}
+
+/// Exact UTF-8 byte length of a string.
+pub fn utf8_byte_len(value: &str) -> usize {
+    value.len()
+}
+
+/// Exact UTF-8 byte length of the composed steering that will be sent.
+pub fn effective_steering_bytes(profile: Option<&ScribeProfile>, freeform_steering: &str) -> usize {
+    utf8_byte_len(&compose_rewrite_steering(profile, freeform_steering))
+}
+
+/// Deterministic offline synthetic fixture rewrite: collapses whitespace runs and trims.
+pub fn fixture_rewrite(transcript: &str) -> String {
+    transcript
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Formats an integer byte count with US thousands separators (e.g. `16,384`).
+pub fn format_bytes(bytes: usize) -> String {
+    let digits = bytes.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+/// Concise human-friendly relative timestamp for compact History rows.
+pub fn format_relative_time(timestamp_ms: u64, now_ms: u64) -> String {
+    let diff_secs = now_ms.saturating_sub(timestamp_ms) / 1000;
+    if diff_secs < 45 {
+        "Just now".to_string()
+    } else if diff_secs < 3600 {
+        format!("{}m ago", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{}h ago", diff_secs / 3600)
+    } else {
+        format!("{}d ago", diff_secs / 86_400)
+    }
+}
+
+/// One completed rewrite attached to a memo. Multiple outputs coexist beside the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoOutput {
+    pub id: String,
+    pub job_id: String,
+    pub draft_handle: String,
+    pub profile_id: String,
+    pub profile_label: String,
+    pub target_id: String,
+    pub target_label: String,
+    pub target_model: String,
+    pub steering: String,
+    pub mode: RouteMode,
+    pub identity: String,
+    pub text: String,
+    pub source_revision: u64,
+    pub steering_revision: u64,
+    pub created_at: u64,
+}
+
+impl MemoOutput {
+    /// Compact notebook page tab label distinguishing profile + model target (e.g. `Email · llm.voice`).
+    pub fn tab_label(&self) -> String {
+        format!("{} \u{00b7} {}", self.profile_label, self.target_model)
+    }
+}
+
+/// One memo in the desktop workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoRecord {
+    pub id: String,
+    pub origin: MemoOrigin,
+    pub training_policy: TrainingPolicy,
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// First captured transcript (preserved beside edits).
+    pub raw_transcript: String,
+    /// Editable working transcript.
+    pub transcript: String,
+    /// Optional freeform steering entered by the user.
+    pub steering: String,
+    /// Selected profile ID, or [`FREEFORM_PROFILE_ID`] when sending steering verbatim.
+    pub selected_profile_id: String,
+    pub source_revision: u64,
+    pub steering_revision: u64,
+    pub outputs: Vec<MemoOutput>,
+    pub active_output_id: Option<String>,
+}
+
+impl MemoRecord {
+    pub fn empty(id: impl Into<String>, now: u64, origin: MemoOrigin) -> Self {
+        Self {
+            id: id.into(),
+            origin,
+            training_policy: origin.training_policy(),
+            created_at: now,
+            updated_at: now,
+            raw_transcript: String::new(),
+            transcript: String::new(),
+            steering: String::new(),
+            selected_profile_id: FREEFORM_PROFILE_ID.to_string(),
+            source_revision: 0,
+            steering_revision: 0,
+            outputs: Vec::new(),
+            active_output_id: None,
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.transcript.trim().is_empty()
+            && self.steering.trim().is_empty()
+            && self.outputs.is_empty()
+            && self.origin == MemoOrigin::DesktopTyped
+    }
+
+    /// True when device vendor terms permanently exclude the memo from evaluation or training.
+    pub fn is_training_excluded(&self) -> bool {
+        self.origin == MemoOrigin::Glasses
+            || self.training_policy == TrainingPolicy::ExcludedDeviceTerms
+    }
+
+    pub fn active_output(&self) -> Option<&MemoOutput> {
+        if self.outputs.is_empty() {
+            return None;
+        }
+        if let Some(id) = self.active_output_id.as_deref() {
+            if let Some(found) = self.outputs.iter().find(|o| o.id == id) {
+                return Some(found);
+            }
+        }
+        self.outputs.last()
+    }
+
+    pub fn output_is_stale(&self, output: &MemoOutput) -> bool {
+        output.source_revision != self.source_revision
+            || output.steering_revision != self.steering_revision
+    }
+
+    /// Concise 1-line truncated snippet for History table rows.
+    pub fn snippet(&self, max_chars: usize) -> String {
+        let compact = self
+            .transcript
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if compact.is_empty() {
+            return "Untitled memo".to_string();
+        }
+        if compact.chars().count() <= max_chars {
+            compact
+        } else {
+            let truncated: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+            format!("{}\u{2026}", truncated.trim_end())
+        }
+    }
+
+    /// Distinct profile labels generated on this memo, preserving first-seen order.
+    pub fn generated_profile_labels(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut labels = Vec::new();
+        for out in &self.outputs {
+            if seen.insert(out.profile_label.clone()) {
+                labels.push(out.profile_label.clone());
+            }
+        }
+        labels
+    }
+}
+
+/// Reasons a rewrite cannot be dispatched yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewriteBlocker {
+    Pending,
+    EmptyTranscript,
+    TranscriptTooLarge,
+    SteeringTooLarge,
+    MemoNotFound,
+}
+
+impl RewriteBlocker {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Pending => "Rewriting. You can keep editing.",
+            Self::EmptyTranscript => "Type a transcript to rewrite.",
+            Self::TranscriptTooLarge => {
+                "The transcript is over this route\u{2019}s size limit. Shorten it to rewrite."
+            }
+            Self::SteeringTooLarge => {
+                "Steering is over this route\u{2019}s size limit. Shorten it to rewrite."
+            }
+            Self::MemoNotFound => "Memo not found.",
+        }
+    }
+
+    pub fn is_warning(self) -> bool {
+        matches!(
+            self,
+            Self::TranscriptTooLarge | Self::SteeringTooLarge | Self::MemoNotFound
+        )
+    }
+}
+
+/// Snapshot of an in-flight synthetic rewrite request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRewrite {
+    pub job_id: String,
+    pub memo_id: String,
+    pub profile_id: String,
+    pub profile_label: String,
+    pub target_id: String,
+    pub target_label: String,
+    pub target_model: String,
+    pub transcript: String,
+    pub user_steering: String,
+    pub source_revision: u64,
+    pub steering_revision: u64,
+}
+
+/// Loaded synthetic sample WAV audio attached to the Compose session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SampleAudio {
+    pub label: String,
+    pub duration_ms: u32,
+}
+
+/// Waiting transcript produced by sample audio when the editor already contains text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateTranscript {
+    pub mode: RouteMode,
+    pub identity: String,
+    pub text: String,
+}
+
+/// Status notice kinds for the Compose source status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusTone {
+    Info,
+    Success,
+    Warning,
+}
+
+/// In-memory session state for the Anvil Scribe desktop studio.
+#[derive(Clone, Debug)]
+pub struct WorkspaceState {
+    pub memos: Vec<MemoRecord>,
+    pub active_memo_id: String,
+    pub custom_profiles: Vec<ScribeProfile>,
+    /// Optional preferred default model target IDs assigned to read-only built-in profiles.
+    pub builtin_default_targets: HashMap<String, String>,
+    pub settings: ScribeSettings,
+    /// Active model target selected in Compose (tracks profile default; overridable per run).
+    pub compose_target_id: String,
+    pub search_query: String,
+    pub last_error: Option<String>,
+    pub pending_rewrite: Option<PendingRewrite>,
+    pub sample_audio: Option<SampleAudio>,
+    pub candidate_transcript: Option<CandidateTranscript>,
+    pub status_notice: Option<(StatusTone, String)>,
+    next_id: u64,
+}
+
+impl WorkspaceState {
+    pub fn new(now: u64) -> Self {
+        let initial_id = "memo-1".to_string();
+        let first = MemoRecord::empty(initial_id.clone(), now, MemoOrigin::DesktopTyped);
+        let settings = ScribeSettings::default();
+        let compose_target_id = settings.default_target_id.clone();
+        Self {
+            memos: vec![first],
+            active_memo_id: initial_id,
+            custom_profiles: Vec::new(),
+            builtin_default_targets: HashMap::new(),
+            settings,
+            compose_target_id,
+            search_query: String::new(),
+            last_error: None,
+            pending_rewrite: None,
+            sample_audio: None,
+            candidate_transcript: None,
+            status_notice: None,
+            next_id: 2,
+        }
+    }
+
+    fn alloc_id(&mut self, prefix: &str) -> String {
+        let id = format!("{prefix}-{}", self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    pub fn all_profiles(&self) -> Vec<ScribeProfile> {
+        let mut list: Vec<ScribeProfile> = builtin_profiles()
+            .into_iter()
+            .map(|mut p| {
+                p.default_target = self.builtin_default_targets.get(&p.id).cloned();
+                p
+            })
+            .collect();
+        list.extend(self.custom_profiles.iter().cloned());
+        list
+    }
+
+    pub fn all_targets(&self) -> Vec<ModelTarget> {
+        let mut list = builtin_targets();
+        list.extend(self.settings.custom_targets.iter().cloned());
+        list
+    }
+
+    pub fn find_profile(&self, profile_id: &str) -> Option<ScribeProfile> {
+        if profile_id == FREEFORM_PROFILE_ID {
+            return None;
+        }
+        self.all_profiles().into_iter().find(|p| p.id == profile_id)
+    }
+
+    pub fn find_target(&self, target_id: &str) -> Option<ModelTarget> {
+        self.all_targets().into_iter().find(|t| t.id == target_id)
+    }
+
+    /// App-level default model configured in Settings, falling back to `llm.voice`.
+    pub fn default_target(&self) -> ModelTarget {
+        self.find_target(&self.settings.default_target_id)
+            .or_else(|| self.find_target(DEFAULT_TARGET_ID))
+            .unwrap_or_else(|| builtin_targets().into_iter().next().expect("builtin targets exist"))
+    }
+
+    /// Resolves the effective model target for a profile: uses the profile's `default_target`
+    /// if set and still present in `all_targets()`, otherwise falls back cleanly to app default.
+    pub fn effective_target_for_profile(&self, profile_id: &str) -> ModelTarget {
+        if let Some(profile) = self.find_profile(profile_id) {
+            if let Some(ref tid) = profile.default_target {
+                if let Some(target) = self.find_target(tid) {
+                    return target;
+                }
+            }
+        }
+        self.default_target()
+    }
+
+    /// Currently active model target in Compose (reflecting profile default or per-run override).
+    pub fn compose_target(&self) -> ModelTarget {
+        self.find_target(&self.compose_target_id)
+            .unwrap_or_else(|| self.effective_target_for_profile(&self.active_memo().selected_profile_id))
+    }
+
+    pub fn active_memo(&self) -> &MemoRecord {
+        self.memos
+            .iter()
+            .find(|m| m.id == self.active_memo_id)
+            .unwrap_or_else(|| self.memos.first().expect("workspace always has one memo"))
+    }
+
+    fn active_memo_mut(&mut self) -> &mut MemoRecord {
+        let active_id = self.active_memo_id.clone();
+        if let Some(idx) = self.memos.iter().position(|m| m.id == active_id) {
+            &mut self.memos[idx]
+        } else {
+            &mut self.memos[0]
+        }
+    }
+
+    pub fn workspace_locked(&self) -> bool {
+        self.pending_rewrite.is_some()
+    }
+
+    pub fn active_transcript_bytes(&self) -> usize {
+        utf8_byte_len(&self.active_memo().transcript)
+    }
+
+    pub fn active_effective_steering_bytes(&self) -> usize {
+        let memo = self.active_memo();
+        let profile = self.find_profile(&memo.selected_profile_id);
+        effective_steering_bytes(profile.as_ref(), &memo.steering)
+    }
+
+    pub fn rewrite_blocker(&self) -> Option<RewriteBlocker> {
+        let memo = self.active_memo();
+        self.rewrite_blocker_for(memo, &memo.selected_profile_id, &memo.steering)
+    }
+
+    pub fn rewrite_blocker_for(
+        &self,
+        memo: &MemoRecord,
+        profile_id: &str,
+        user_steering: &str,
+    ) -> Option<RewriteBlocker> {
+        if self.pending_rewrite.is_some() {
+            return Some(RewriteBlocker::Pending);
+        }
+        if memo.transcript.trim().is_empty() {
+            return Some(RewriteBlocker::EmptyTranscript);
+        }
+        if utf8_byte_len(&memo.transcript) > FIXTURE_LIMITS.transcript_bytes {
+            return Some(RewriteBlocker::TranscriptTooLarge);
+        }
+        let profile = self.find_profile(profile_id);
+        if effective_steering_bytes(profile.as_ref(), user_steering) > FIXTURE_LIMITS.steering_bytes
+        {
+            return Some(RewriteBlocker::SteeringTooLarge);
+        }
+        None
+    }
+
+    /// Computes the live status icon, tone, and message shown at the bottom of the Source pane.
+    pub fn source_status(&self) -> (&'static str, StatusTone, String) {
+        if self.pending_rewrite.is_some() {
+            return (
+                "\u{2026}",
+                StatusTone::Info,
+                RewriteBlocker::Pending.message().to_string(),
+            );
+        }
+        if let Some((tone, ref msg)) = self.status_notice {
+            let icon = match tone {
+                StatusTone::Success => "\u{2713}",
+                StatusTone::Warning => "\u{26a0}",
+                StatusTone::Info => "\u{24d8}",
+            };
+            return (icon, tone, msg.clone());
+        }
+        if self.candidate_transcript.is_some() {
+            return (
+                "\u{24d8}",
+                StatusTone::Info,
+                "A transcript from the audio is ready. Replace your text with it, or keep your text."
+                    .to_string(),
+            );
+        }
+        if let Some(blocker) = self.rewrite_blocker() {
+            let (icon, tone) = if blocker.is_warning() {
+                ("\u{26a0}", StatusTone::Warning)
+            } else {
+                ("\u{24d8}", StatusTone::Info)
+            };
+            return (icon, tone, blocker.message().to_string());
+        }
+        let memo = self.active_memo();
+        if let Some(out) = memo.active_output() {
+            if !memo.output_is_stale(out) {
+                return (
+                    "\u{2713}",
+                    StatusTone::Success,
+                    "Notebook updated.".to_string(),
+                );
+            }
+        }
+        (
+            "\u{24d8}",
+            StatusTone::Info,
+            "Ready to rewrite.".to_string(),
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Memo operations
+
+    /// Non-destructive Compose stage clear.
+    ///
+    /// If the active memo holds recorded/imported audio, saved outputs, or non-empty
+    /// text worth preserving in History, starts a fresh blank memo while preserving
+    /// the prior memo in History. If the active memo is already blank scratch with
+    /// no audio or outputs, resets it in place without cluttering History.
+    pub fn clear_compose(&mut self, now: u64) {
+        if self.workspace_locked() {
+            return;
+        }
+        let current = self.active_memo();
+        let worth_preserving = !current.is_blank() || self.sample_audio.is_some();
+
+        if worth_preserving {
+            let id = self.alloc_id("memo");
+            let fresh = MemoRecord::empty(id.clone(), now, MemoOrigin::DesktopTyped);
+            self.memos.insert(0, fresh);
+            self.memos.truncate(MAX_SESSION_MEMOS);
+            self.active_memo_id = id;
+        } else {
+            let memo = self.active_memo_mut();
+            memo.transcript.clear();
+            memo.raw_transcript.clear();
+            memo.steering.clear();
+            memo.selected_profile_id = FREEFORM_PROFILE_ID.to_string();
+            memo.updated_at = now;
+        }
+
+        self.compose_target_id = self.default_target().id;
+        self.sample_audio = None;
+        self.candidate_transcript = None;
+        self.status_notice = None;
+        self.last_error = None;
+    }
+
+    pub fn new_memo(&mut self, now: u64) {
+        self.clear_compose(now);
+    }
+
+    pub fn select_memo(&mut self, memo_id: &str) {
+        if self.workspace_locked() {
+            return;
+        }
+        if memo_id == self.active_memo_id || !self.memos.iter().any(|m| m.id == memo_id) {
+            return;
+        }
+        self.active_memo_id = memo_id.to_string();
+        let prof_id = self.active_memo().selected_profile_id.clone();
+        self.compose_target_id = self.effective_target_for_profile(&prof_id).id;
+        self.sample_audio = None;
+        self.candidate_transcript = None;
+        self.status_notice = None;
+        self.last_error = None;
+    }
+
+    pub fn delete_memo(&mut self, memo_id: &str, now: u64) {
+        if self.workspace_locked() {
+            return;
+        }
+        let prev_len = self.memos.len();
+        self.memos.retain(|m| m.id != memo_id);
+        if self.memos.len() == prev_len {
+            return;
+        }
+        if self.memos.is_empty() {
+            let id = self.alloc_id("memo");
+            self.memos
+                .push(MemoRecord::empty(id.clone(), now, MemoOrigin::DesktopTyped));
+            self.active_memo_id = id;
+        } else if self.active_memo_id == memo_id {
+            self.active_memo_id = self.memos[0].id.clone();
+        }
+        let prof_id = self.active_memo().selected_profile_id.clone();
+        self.compose_target_id = self.effective_target_for_profile(&prof_id).id;
+        self.sample_audio = None;
+        self.candidate_transcript = None;
+        self.status_notice = None;
+        self.last_error = None;
+    }
+
+    /// Deletes a single output page from a memo without deleting the memo or its transcript.
+    pub fn delete_output(&mut self, memo_id: &str, output_id: &str) -> bool {
+        let Some(memo) = self.memos.iter_mut().find(|m| m.id == memo_id) else {
+            return false;
+        };
+        let Some(pos) = memo.outputs.iter().position(|o| o.id == output_id) else {
+            return false;
+        };
+        memo.outputs.remove(pos);
+        if memo.active_output_id.as_deref() == Some(output_id) {
+            memo.active_output_id = if memo.outputs.is_empty() {
+                None
+            } else {
+                let next_idx = pos.saturating_sub(1).min(memo.outputs.len() - 1);
+                Some(memo.outputs[next_idx].id.clone())
+            };
+        }
+        true
+    }
+
+    pub fn update_transcript(&mut self, text: String, now: u64) {
+        let memo = self.active_memo_mut();
+        if memo.transcript == text {
+            return;
+        }
+        if memo.raw_transcript.is_empty() && !text.trim().is_empty() {
+            memo.raw_transcript = text.clone();
+        }
+        memo.transcript = text;
+        memo.source_revision += 1;
+        memo.updated_at = now;
+        // Glasses provenance is strictly immutable: never alter memo.origin or training_policy here.
+        self.status_notice = None;
+    }
+
+    pub fn update_steering(&mut self, text: String, now: u64) {
+        let memo = self.active_memo_mut();
+        if memo.steering == text {
+            return;
+        }
+        memo.steering = text;
+        memo.steering_revision += 1;
+        memo.updated_at = now;
+        self.status_notice = None;
+    }
+
+    /// Selects a profile in Compose and automatically updates the Compose model selection
+    /// to that profile's effective default model target.
+    pub fn select_profile(&mut self, profile_id: &str, now: u64) {
+        let valid =
+            profile_id == FREEFORM_PROFILE_ID || self.find_profile(profile_id).is_some();
+        if !valid {
+            return;
+        }
+        let effective_target = self.effective_target_for_profile(profile_id);
+        self.compose_target_id = effective_target.id;
+
+        let memo = self.active_memo_mut();
+        if memo.selected_profile_id == profile_id {
+            return;
+        }
+        memo.selected_profile_id = profile_id.to_string();
+        memo.steering_revision += 1;
+        memo.updated_at = now;
+        self.status_notice = None;
+    }
+
+    /// Manually overrides the Compose model target for the current run without mutating
+    /// the selected profile's default target or Settings' app default.
+    pub fn select_compose_target(&mut self, target_id: &str) {
+        if self.find_target(target_id).is_some() {
+            self.compose_target_id = target_id.to_string();
+            self.last_error = None;
+        }
+    }
+
+    /// Updates origin unless the memo is permanently classified as Glasses / excluded.
+    pub fn set_memo_origin(&mut self, origin: MemoOrigin, now: u64) {
+        let memo = self.active_memo_mut();
+        if memo.origin == MemoOrigin::Glasses
+            || memo.training_policy == TrainingPolicy::ExcludedDeviceTerms
+        {
+            memo.origin = MemoOrigin::Glasses;
+            memo.training_policy = TrainingPolicy::ExcludedDeviceTerms;
+            return;
+        }
+        memo.origin = origin;
+        memo.training_policy = origin.training_policy();
+        memo.updated_at = now;
+    }
+
+    /// Imports an external memo (such as a smart-glasses memo) with fail-closed provenance.
+    #[allow(dead_code)]
+    pub fn import_external_memo(
+        &mut self,
+        id: impl Into<String>,
+        origin: MemoOrigin,
+        raw_transcript: impl Into<String>,
+        created_at: u64,
+    ) {
+        let id = id.into();
+        if self.memos.iter().any(|m| m.id == id) {
+            return;
+        }
+        let raw = raw_transcript.into();
+        let memo = MemoRecord {
+            id,
+            origin,
+            training_policy: origin.training_policy(),
+            created_at,
+            updated_at: created_at,
+            raw_transcript: raw.clone(),
+            transcript: raw,
+            steering: String::new(),
+            selected_profile_id: FREEFORM_PROFILE_ID.to_string(),
+            source_revision: 1,
+            steering_revision: 0,
+            outputs: Vec::new(),
+            active_output_id: None,
+        };
+        self.memos.insert(0, memo);
+        self.memos.truncate(MAX_SESSION_MEMOS);
+        self.last_error = None;
+    }
+
+    pub fn filtered_memos(&self) -> Vec<&MemoRecord> {
+        let q = self.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.memos.iter().collect();
+        }
+        self.memos
+            .iter()
+            .filter(|memo| {
+                memo.transcript.to_lowercase().contains(&q)
+                    || memo.steering.to_lowercase().contains(&q)
+                    || memo.outputs.iter().any(|out| {
+                        out.text.to_lowercase().contains(&q)
+                            || out.profile_label.to_lowercase().contains(&q)
+                            || out.target_model.to_lowercase().contains(&q)
+                    })
+            })
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Sample audio capture & synthetic transcription
+
+    pub fn load_sample_audio(&mut self, now: u64) {
+        self.sample_audio = Some(SampleAudio {
+            label: "sample-16k-mono.wav".to_string(),
+            duration_ms: 2400,
+        });
+        self.set_memo_origin(MemoOrigin::DesktopImport, now);
+        self.status_notice = None;
+    }
+
+    pub fn transcribe_sample_audio(&mut self, now: u64) -> bool {
+        if self.sample_audio.is_none() || self.pending_rewrite.is_some() {
+            return false;
+        }
+        if self.candidate_transcript.is_some() {
+            return false;
+        }
+        let existing_empty = self.active_memo().transcript.trim().is_empty();
+        if existing_empty {
+            self.update_transcript(FIXTURE_TRANSCRIPT.to_string(), now);
+            self.status_notice = Some((
+                StatusTone::Success,
+                "Transcript added from the audio. Review it before you rewrite.".to_string(),
+            ));
+        } else {
+            self.candidate_transcript = Some(CandidateTranscript {
+                mode: RouteMode::Fixture,
+                identity: FIXTURE_TRANSCRIBE_IDENTITY.to_string(),
+                text: FIXTURE_TRANSCRIPT.to_string(),
+            });
+            self.status_notice = None;
+        }
+        true
+    }
+
+    pub fn accept_candidate(&mut self, now: u64) {
+        if let Some(candidate) = self.candidate_transcript.take() {
+            self.update_transcript(candidate.text, now);
+            self.status_notice = Some((
+                StatusTone::Success,
+                "Transcript added from the audio. Review it before you rewrite.".to_string(),
+            ));
+        }
+    }
+
+    pub fn keep_existing_transcript(&mut self) {
+        if self.candidate_transcript.take().is_some() {
+            self.status_notice = None;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Synthetic rewrite, History re-encoding & multi-output management
+
+    /// Begins an in-flight synthetic rewrite job for the active Compose memo.
+    pub fn begin_rewrite(&mut self) -> Result<PendingRewrite, RewriteBlocker> {
+        let memo_id = self.active_memo_id.clone();
+        let profile_id = self.active_memo().selected_profile_id.clone();
+        let target_id = self.compose_target().id;
+        let steering = self.active_memo().steering.clone();
+        self.begin_rewrite_for_memo(&memo_id, &profile_id, &target_id, &steering)
+    }
+
+    /// Begins an in-flight synthetic rewrite job for any memo (active Compose or History row).
+    pub fn begin_rewrite_for_memo(
+        &mut self,
+        memo_id: &str,
+        profile_id: &str,
+        target_id: &str,
+        user_steering: &str,
+    ) -> Result<PendingRewrite, RewriteBlocker> {
+        let Some(memo) = self.memos.iter().find(|m| m.id == memo_id).cloned() else {
+            return Err(RewriteBlocker::MemoNotFound);
+        };
+        if let Some(blocker) = self.rewrite_blocker_for(&memo, profile_id, user_steering) {
+            return Err(blocker);
+        }
+        let profile = self.find_profile(profile_id);
+        let target = self
+            .find_target(target_id)
+            .unwrap_or_else(|| self.effective_target_for_profile(profile_id));
+        let job_id = self.alloc_id("job");
+        let pending = PendingRewrite {
+            job_id,
+            memo_id: memo.id,
+            profile_id: profile
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| FREEFORM_PROFILE_ID.to_string()),
+            profile_label: profile
+                .as_ref()
+                .map(|p| p.label.clone())
+                .unwrap_or_else(|| "Freeform".to_string()),
+            target_id: target.id,
+            target_label: target.label,
+            target_model: target.model,
+            transcript: memo.transcript,
+            user_steering: user_steering.to_string(),
+            source_revision: memo.source_revision,
+            steering_revision: memo.steering_revision,
+        };
+        self.pending_rewrite = Some(pending.clone());
+        self.status_notice = None;
+        Ok(pending)
+    }
+
+    /// Completes an in-flight synthetic rewrite job if it is still current and not cancelled.
+    pub fn complete_rewrite(&mut self, job_id: &str, now: u64) -> Option<MemoOutput> {
+        let pending = self.pending_rewrite.as_ref()?;
+        if pending.job_id != job_id {
+            return None;
+        }
+        let pending = self.pending_rewrite.take()?;
+
+        let memo_idx = self.memos.iter().position(|m| m.id == pending.memo_id)?;
+        if self.memos[memo_idx].source_revision != pending.source_revision
+            || self.memos[memo_idx].steering_revision != pending.steering_revision
+        {
+            self.status_notice = Some((
+                StatusTone::Warning,
+                "Output not applied because the text changed while it was being written. Your edits and earlier pages are kept."
+                    .to_string(),
+            ));
+            return None;
+        }
+
+        let rewritten = fixture_rewrite(&pending.transcript);
+        let out_id = format!("out-{}", pending.job_id);
+        let handle = format!("draft-{}", pending.job_id);
+        let output = MemoOutput {
+            id: out_id.clone(),
+            job_id: pending.job_id,
+            draft_handle: handle,
+            profile_id: pending.profile_id,
+            profile_label: pending.profile_label,
+            target_id: pending.target_id,
+            target_label: pending.target_label,
+            target_model: pending.target_model,
+            steering: pending.user_steering,
+            mode: RouteMode::Fixture,
+            identity: FIXTURE_IDENTITY.to_string(),
+            text: rewritten,
+            source_revision: pending.source_revision,
+            steering_revision: pending.steering_revision,
+            created_at: now,
+        };
+
+        let memo = &mut self.memos[memo_idx];
+        memo.outputs.push(output.clone());
+        memo.active_output_id = Some(out_id);
+        memo.updated_at = now;
+        self.status_notice = None;
+        Some(output)
+    }
+
+    /// Immediately re-encodes any memo (including historical memos) with the chosen profile
+    /// and model target, appending a fresh output while preserving all prior outputs.
+    pub fn reencode_memo(
+        &mut self,
+        memo_id: &str,
+        profile_id: &str,
+        target_id: &str,
+        steering: &str,
+        now: u64,
+    ) -> Result<MemoOutput, RewriteBlocker> {
+        let pending = self.begin_rewrite_for_memo(memo_id, profile_id, target_id, steering)?;
+        self.complete_rewrite(&pending.job_id, now)
+            .ok_or(RewriteBlocker::MemoNotFound)
+    }
+
+    /// Cancels any active in-flight rewrite while preserving user edits and previous outputs.
+    pub fn cancel_rewrite(&mut self) -> bool {
+        if self.pending_rewrite.take().is_some() {
+            self.status_notice = Some((
+                StatusTone::Info,
+                "Rewrite cancelled. Your edits and earlier pages are kept.".to_string(),
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn select_output(&mut self, output_id: &str) {
+        let memo = self.active_memo_mut();
+        if memo.outputs.iter().any(|o| o.id == output_id) {
+            memo.active_output_id = Some(output_id.to_string());
+        }
+    }
+
+    pub fn select_output_for_memo(&mut self, memo_id: &str, output_id: &str) {
+        if let Some(memo) = self.memos.iter_mut().find(|m| m.id == memo_id) {
+            if memo.outputs.iter().any(|o| o.id == output_id) {
+                memo.active_output_id = Some(output_id.to_string());
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Profile CRUD & per-profile default model target
+
+    fn validate_profile_fields(label: &str, description: &str, prompt: &str) -> Option<&'static str> {
+        if label.trim().is_empty() {
+            return Some("Give the profile a name.");
+        }
+        if label.trim().chars().count() > 48 {
+            return Some("Keep the profile name under 48 characters.");
+        }
+        if description.trim().chars().count() > 160 {
+            return Some("Keep the description under 160 characters.");
+        }
+        if prompt.trim().is_empty() {
+            return Some("Add rewrite instructions for this profile.");
+        }
+        if prompt.trim().chars().count() > 1600 {
+            return Some("Keep profile instructions under 1,600 characters.");
+        }
+        None
+    }
+
+    fn normalize_optional_target(&self, target_id: Option<String>) -> Result<Option<String>, String> {
+        match target_id {
+            None => Ok(None),
+            Some(ref id) if id.trim().is_empty() => Ok(None),
+            Some(id) => {
+                let trimmed = id.trim().to_string();
+                if self.find_target(&trimmed).is_some() {
+                    Ok(Some(trimmed))
+                } else {
+                    Err("Selected default model does not exist.".to_string())
+                }
+            }
+        }
+    }
+
+    /// Assigns or clears the preferred default model target for ANY profile (built-in or custom).
+    /// Built-in prompts remain strictly read-only.
+    pub fn set_profile_default_target(
+        &mut self,
+        profile_id: &str,
+        target_id: Option<String>,
+    ) -> Result<(), String> {
+        let normalized = self.normalize_optional_target(target_id)?;
+        if is_builtin_profile_id(profile_id) {
+            match normalized {
+                Some(tid) => {
+                    self.builtin_default_targets
+                        .insert(profile_id.to_string(), tid);
+                }
+                None => {
+                    self.builtin_default_targets.remove(profile_id);
+                }
+            }
+        } else if let Some(custom) = self.custom_profiles.iter_mut().find(|p| p.id == profile_id) {
+            custom.default_target = normalized;
+        } else {
+            let msg = "Profile not found.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+
+        // If this profile is currently active in Compose, reflect the new effective default.
+        if self.active_memo().selected_profile_id == profile_id {
+            self.compose_target_id = self.effective_target_for_profile(profile_id).id;
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    fn unique_custom_slug(&self, base: &str) -> String {
+        let mut taken: HashSet<String> = builtin_profiles().into_iter().map(|p| p.id).collect();
+        taken.insert(FREEFORM_PROFILE_ID.to_string());
+        for p in &self.custom_profiles {
+            taken.insert(p.id.clone());
+        }
+        if !taken.contains(base) {
+            return base.to_string();
+        }
+        for i in 2..=99 {
+            let suffix = format!("-{i}");
+            let max_prefix = 32usize.saturating_sub(suffix.len());
+            let prefix: String = base.chars().take(max_prefix).collect();
+            let candidate = format!("{}{}", prefix.trim_end_matches(['-', '_']), suffix);
+            if !taken.contains(&candidate) && is_valid_slug(&candidate) {
+                return candidate;
+            }
+        }
+        format!(
+            "{}-{}",
+            base.chars().take(26).collect::<String>(),
+            self.custom_profiles.len() + 1
+        )
+    }
+
+    pub fn create_custom_profile(&mut self, input: ProfileInput) -> Result<ScribeProfile, String> {
+        if self.custom_profiles.len() >= MAX_CUSTOM_PROFILES {
+            let msg = format!("You can keep up to {MAX_CUSTOM_PROFILES} custom profiles.");
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if let Some(err) =
+            Self::validate_profile_fields(&input.label, &input.description, &input.prompt)
+        {
+            self.last_error = Some(err.to_string());
+            return Err(err.to_string());
+        }
+        let default_target = match self.normalize_optional_target(input.default_target) {
+            Ok(val) => val,
+            Err(msg) => {
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+
+        let requested_slug = match &input.id {
+            Some(explicit) => explicit.trim().to_ascii_lowercase(),
+            None => slugify_profile_label(&input.label),
+        };
+        if !is_valid_slug(&requested_slug) {
+            let msg =
+                "Profile IDs use lowercase letters, digits, hyphens or underscores.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if is_builtin_profile_id(&requested_slug) || requested_slug == FREEFORM_PROFILE_ID {
+            if input.id.is_some() {
+                let msg = "Built-in profile IDs are reserved.".to_string();
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        }
+        let id = if input.id.is_some() {
+            requested_slug
+        } else {
+            self.unique_custom_slug(&requested_slug)
+        };
+        if self.custom_profiles.iter().any(|p| p.id == id) {
+            let msg = "A custom profile with that ID already exists.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let created = ScribeProfile {
+            id,
+            label: input.label.trim().to_string(),
+            description: input.description.trim().to_string(),
+            prompt: input.prompt.trim().to_string(),
+            builtin: false,
+            default_target,
+        };
+        self.custom_profiles.push(created.clone());
+        self.last_error = None;
+        Ok(created)
+    }
+
+    pub fn update_custom_profile(
+        &mut self,
+        id: &str,
+        label: &str,
+        description: &str,
+        prompt: &str,
+        default_target: Option<String>,
+    ) -> Result<(), String> {
+        if is_builtin_profile_id(id) {
+            let msg =
+                "Built-in profiles are read-only. Duplicate one to customize it.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let normalized_target = match self.normalize_optional_target(default_target) {
+            Ok(val) => val,
+            Err(msg) => {
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        let Some(pos) = self.custom_profiles.iter().position(|p| p.id == id) else {
+            return Ok(());
+        };
+        if let Some(err) = Self::validate_profile_fields(label, description, prompt) {
+            self.last_error = Some(err.to_string());
+            return Err(err.to_string());
+        }
+        let profile = &mut self.custom_profiles[pos];
+        profile.label = label.trim().to_string();
+        profile.description = description.trim().to_string();
+        profile.prompt = prompt.trim().to_string();
+        profile.default_target = normalized_target;
+
+        if self.active_memo().selected_profile_id == id {
+            self.compose_target_id = self.effective_target_for_profile(id).id;
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn delete_custom_profile(&mut self, id: &str) -> Result<(), String> {
+        if is_builtin_profile_id(id) {
+            let msg = "Built-in profiles can\u{2019}t be deleted.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let prev = self.custom_profiles.len();
+        self.custom_profiles.retain(|p| p.id != id);
+        if self.custom_profiles.len() == prev {
+            return Ok(());
+        }
+        let active_was_deleted = self.active_memo().selected_profile_id == id;
+        for memo in &mut self.memos {
+            if memo.selected_profile_id == id {
+                memo.selected_profile_id = FREEFORM_PROFILE_ID.to_string();
+                memo.steering_revision += 1;
+            }
+        }
+        if active_was_deleted {
+            self.compose_target_id = self.default_target().id;
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn duplicate_profile(&mut self, source_id: &str) -> Result<ScribeProfile, String> {
+        let Some(source) = self.find_profile(source_id) else {
+            return Err("Profile not found.".to_string());
+        };
+        let label: String = format!("{} (custom)", source.label)
+            .chars()
+            .take(48)
+            .collect();
+        self.create_custom_profile(ProfileInput {
+            id: None,
+            label,
+            description: source.description,
+            prompt: source.prompt,
+            default_target: source.default_target,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings & model targets
+
+    pub fn update_connection(&mut self, mode: ConnectionMode, server_url: &str) -> Result<(), String> {
+        let trimmed = server_url.trim();
+        if !trimmed.is_empty() && !is_valid_http_url(trimmed) {
+            let msg = "Enter an http:// or https:// server URL.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        self.settings.connection_mode = mode;
+        self.settings.server_url = trimmed.to_string();
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Sets the app-level default model target in Settings.
+    pub fn select_default_target(&mut self, target_id: &str) {
+        if self.find_target(target_id).is_none() {
+            return;
+        }
+        self.settings.default_target_id = target_id.to_string();
+        let active_profile_id = self.active_memo().selected_profile_id.clone();
+        let active_has_own_default = self
+            .find_profile(&active_profile_id)
+            .and_then(|p| p.default_target)
+            .is_some();
+        if !active_has_own_default {
+            self.compose_target_id = target_id.to_string();
+        }
+        self.last_error = None;
+    }
+
+    fn unique_target_slug(&self, base: &str) -> String {
+        let mut taken: HashSet<String> = builtin_targets().into_iter().map(|t| t.id).collect();
+        for t in &self.settings.custom_targets {
+            taken.insert(t.id.clone());
+        }
+        if !taken.contains(base) {
+            return base.to_string();
+        }
+        for i in 2..=99 {
+            let suffix = format!("-{i}");
+            let max_prefix = 32usize.saturating_sub(suffix.len());
+            let prefix: String = base.chars().take(max_prefix).collect();
+            let candidate = format!("{}{}", prefix.trim_end_matches(['-', '_']), suffix);
+            if !taken.contains(&candidate) && is_valid_slug(&candidate) {
+                return candidate;
+            }
+        }
+        format!(
+            "{}-{}",
+            base.chars().take(26).collect::<String>(),
+            self.settings.custom_targets.len() + 1
+        )
+    }
+
+    pub fn add_custom_target(&mut self, input: TargetInput) -> Result<ModelTarget, String> {
+        if self.settings.custom_targets.len() >= MAX_CUSTOM_TARGETS {
+            let msg = format!("You can keep up to {MAX_CUSTOM_TARGETS} custom models.");
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let label = input.label.trim();
+        let model = input.model.trim();
+        let endpoint_url = input.endpoint_url.trim();
+        let detail = input.detail.trim();
+
+        if label.is_empty() {
+            let msg = "Give the model a label.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if label.chars().count() > 48 {
+            let msg = "Keep the model label under 48 characters.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if model.is_empty() {
+            let msg = "Enter the exact model ID.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if model.chars().count() > 128 {
+            let msg = "Keep the model ID under 128 characters.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if endpoint_url.is_empty() || !is_valid_http_url(endpoint_url) {
+            let msg = "Enter a valid http:// or https:// endpoint URL.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let credential_ref = match validate_credential_ref(&input.credential_ref) {
+            Ok(val) => val,
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+
+        let id = self.unique_target_slug(&slugify_profile_label(label));
+        let created = ModelTarget {
+            id: id.clone(),
+            label: label.to_string(),
+            detail: if detail.is_empty() {
+                "Custom model endpoint".to_string()
+            } else {
+                detail.chars().take(120).collect()
+            },
+            model: model.to_string(),
+            provider: ModelProvider::Custom,
+            endpoint_url: endpoint_url.to_string(),
+            credential_ref,
+            builtin: false,
+        };
+        self.settings.custom_targets.push(created.clone());
+        self.select_default_target(&id);
+        self.last_error = None;
+        Ok(created)
+    }
+
+    pub fn delete_custom_target(&mut self, target_id: &str) -> Result<(), String> {
+        if is_builtin_target_id(target_id) {
+            let msg = "Built-in Anvil Serving targets can\u{2019}t be deleted.".to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let prev = self.settings.custom_targets.len();
+        self.settings.custom_targets.retain(|t| t.id != target_id);
+        if self.settings.custom_targets.len() == prev {
+            return Ok(());
+        }
+        if self.settings.default_target_id == target_id {
+            self.settings.default_target_id = DEFAULT_TARGET_ID.to_string();
+        }
+        if self.compose_target_id == target_id {
+            let active_prof = self.active_memo().selected_profile_id.clone();
+            self.compose_target_id = self.effective_target_for_profile(&active_prof).id;
+        }
+        self.last_error = None;
+        Ok(())
+    }
+
+    pub fn clear_error(&mut self) {
+        self.last_error = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_profiles_catalog_has_all_eight_read_only_profiles() {
+        let profiles = builtin_profiles();
+        assert_eq!(profiles.len(), 8);
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "note",
+                "email",
+                "message",
+                "technical-doc",
+                "minutes",
+                "tasks",
+                "clarify",
+                "summary"
+            ]
+        );
+        for profile in &profiles {
+            assert!(profile.builtin);
+            assert!(profile.default_target.is_none());
+            assert!(!profile.label.is_empty());
+            assert!(!profile.description.is_empty());
+            assert!(!profile.prompt.is_empty());
+            assert!(is_valid_slug(&profile.id));
+        }
+
+        let mut ws = WorkspaceState::new(100);
+        assert!(ws.update_custom_profile("email", "Hack", "d", "p", None).is_err());
+        assert!(ws.delete_custom_profile("email").is_err());
+        assert!(ws.last_error.is_some());
+    }
+
+    #[test]
+    fn per_profile_default_targets_work_for_builtin_custom_and_deleted_fallback() {
+        let mut ws = WorkspaceState::new(100);
+
+        // App default starts as llm.voice ("voice")
+        assert_eq!(ws.effective_target_for_profile("email").model, "llm.voice");
+
+        // Assign "primary" (llm.primary) to built-in Email profile without mutating prompt
+        let orig_prompt = ws.find_profile("email").unwrap().prompt;
+        ws.set_profile_default_target("email", Some("primary".into()))
+            .expect("set builtin profile default target");
+        let email = ws.find_profile("email").unwrap();
+        assert_eq!(email.prompt, orig_prompt);
+        assert_eq!(email.default_target.as_deref(), Some("primary"));
+        assert_eq!(ws.effective_target_for_profile("email").model, "llm.primary");
+
+        // Selecting Email in Compose auto-updates compose_target to llm.primary
+        ws.select_profile("email", 101);
+        assert_eq!(ws.compose_target().model, "llm.primary");
+
+        // Manual override in Compose overrides for this run only without mutating profile
+        ws.select_compose_target("secondary");
+        assert_eq!(ws.compose_target().model, "llm.secondary");
+        assert_eq!(
+            ws.find_profile("email").unwrap().default_target.as_deref(),
+            Some("primary")
+        );
+
+        // Switching to Summary (no profile default) falls back to app default (llm.voice)
+        ws.select_profile("summary", 102);
+        assert_eq!(ws.compose_target().model, "llm.voice");
+
+        // Create a custom model and assign it to a custom profile, then delete the custom model -> graceful fallback!
+        let custom_model = ws
+            .add_custom_target(TargetInput {
+                label: "Fast Cloud".into(),
+                detail: "Test".into(),
+                model: "gpt-4.1-mini".into(),
+                endpoint_url: "https://api.example.test/v1".into(),
+                credential_ref: "keychain:fast-cloud".into(),
+            })
+            .expect("custom model added");
+
+        // Reset app default to voice so we test profile-specific fallback cleanly
+        ws.select_default_target("voice");
+
+        let custom_prof = ws
+            .create_custom_profile(ProfileInput {
+                id: None,
+                label: "Exec brief".into(),
+                description: "Short bullets".into(),
+                prompt: "Three bullets.".into(),
+                default_target: Some(custom_model.id.clone()),
+            })
+            .expect("custom profile with default target");
+
+        assert_eq!(
+            ws.effective_target_for_profile(&custom_prof.id).model,
+            "gpt-4.1-mini"
+        );
+        ws.select_profile(&custom_prof.id, 103);
+        assert_eq!(ws.compose_target().model, "gpt-4.1-mini");
+
+        // Deleting the custom model gracefully falls back to app default without error
+        ws.delete_custom_target(&custom_model.id)
+            .expect("deleted custom target");
+        assert_eq!(
+            ws.effective_target_for_profile(&custom_prof.id).model,
+            "llm.voice"
+        );
+        assert_eq!(ws.compose_target().model, "llm.voice");
+    }
+
+    #[test]
+    fn steering_composition_handles_freeform_profile_and_extra_steering() {
+        assert_eq!(compose_rewrite_steering(None, "keep it brief"), "keep it brief");
+        assert_eq!(compose_rewrite_steering(None, "  exact  "), "  exact  ");
+
+        let profiles = builtin_profiles();
+        let email = profiles.iter().find(|p| p.id == "email").unwrap();
+        assert_eq!(compose_rewrite_steering(Some(email), "   "), email.prompt);
+
+        let composed = compose_rewrite_steering(Some(email), " Address it to Sam ");
+        assert!(composed.starts_with(&email.prompt));
+        assert!(composed.ends_with("\n\nAdditional steering:\nAddress it to Sam"));
+        assert_eq!(
+            effective_steering_bytes(Some(email), " Address it to Sam "),
+            composed.len()
+        );
+    }
+
+    #[test]
+    fn glasses_excluded_device_terms_is_strictly_immutable() {
+        let mut ws = WorkspaceState::new(100);
+        ws.import_external_memo("glasses-1", MemoOrigin::Glasses, "Raw glasses note", 200);
+        ws.select_memo("glasses-1");
+
+        assert_eq!(ws.active_memo().origin, MemoOrigin::Glasses);
+        assert_eq!(
+            ws.active_memo().training_policy,
+            TrainingPolicy::ExcludedDeviceTerms
+        );
+        assert!(ws.active_memo().is_training_excluded());
+
+        ws.update_transcript("Edited glasses memo".into(), 210);
+        ws.update_steering("Tighten".into(), 211);
+        ws.select_profile("summary", 212);
+        ws.set_memo_origin(MemoOrigin::DesktopTyped, 213);
+        ws.load_sample_audio(214);
+
+        assert_eq!(ws.active_memo().origin, MemoOrigin::Glasses);
+        assert_eq!(
+            ws.active_memo().training_policy,
+            TrainingPolicy::ExcludedDeviceTerms
+        );
+        assert!(ws.active_memo().is_training_excluded());
+    }
+
+    #[test]
+    fn multi_output_attribution_delete_output_and_history_reencode() {
+        let mut ws = WorkspaceState::new(100);
+        ws.update_transcript("  Meet   at\nnoon.  ".into(), 101);
+        let memo1_id = ws.active_memo_id.clone();
+
+        ws.select_profile("email", 102);
+        let job1 = ws.begin_rewrite().expect("first rewrite");
+        let out1 = ws.complete_rewrite(&job1.job_id, 103).expect("done");
+        assert_eq!(out1.text, "Meet at noon.");
+        assert_eq!(out1.target_id, "voice");
+        assert_eq!(out1.target_model, "llm.voice");
+        assert_eq!(out1.tab_label(), "Email \u{00b7} llm.voice");
+
+        // Re-run same profile on Primary model (distinct tab attribution!)
+        ws.select_compose_target("primary");
+        let job2 = ws.begin_rewrite().expect("second rewrite");
+        let out2 = ws.complete_rewrite(&job2.job_id, 104).expect("done");
+        assert_eq!(out2.target_id, "primary");
+        assert_eq!(out2.target_model, "llm.primary");
+        assert_eq!(out2.tab_label(), "Email \u{00b7} llm.primary");
+        assert_eq!(ws.active_memo().outputs.len(), 2);
+
+        // Clear Compose -> starts fresh memo #2 while memo #1 stays in History
+        ws.clear_compose(105);
+        assert_ne!(ws.active_memo_id, memo1_id);
+        assert_eq!(ws.memos.len(), 2);
+
+        // Re-encode historical memo #1 directly from History without switching active Compose memo!
+        let out3 = ws
+            .reencode_memo(&memo1_id, "tasks", "secondary", "", 106)
+            .expect("history reencode succeeds");
+        assert_eq!(out3.profile_label, "Task list");
+        assert_eq!(out3.target_model, "llm.secondary");
+
+        let memo1 = ws.memos.iter().find(|m| m.id == memo1_id).unwrap();
+        assert_eq!(memo1.outputs.len(), 3);
+        assert_eq!(memo1.generated_profile_labels(), vec!["Email", "Task list"]);
+
+        // Delete one individual output without deleting the memo or its transcript
+        assert!(ws.delete_output(&memo1_id, &out2.id));
+        let memo1_after = ws.memos.iter().find(|m| m.id == memo1_id).unwrap();
+        assert_eq!(memo1_after.outputs.len(), 2);
+        assert_eq!(memo1_after.transcript, "  Meet   at\nnoon.  ");
+        assert!(memo1_after.outputs.iter().all(|o| o.id != out2.id));
+    }
+
+    #[test]
+    fn clear_compose_preserves_meaningful_memos_and_avoids_blank_clutter() {
+        let mut ws = WorkspaceState::new(100);
+        assert_eq!(ws.memos.len(), 1);
+
+        // Clearing an already blank memo resets in place without adding empty memos to History
+        ws.select_profile("summary", 101);
+        ws.clear_compose(102);
+        assert_eq!(ws.memos.len(), 1);
+        assert_eq!(ws.active_memo().selected_profile_id, FREEFORM_PROFILE_ID);
+
+        // Loading sample audio makes the memo worth preserving
+        ws.load_sample_audio(103);
+        ws.clear_compose(104);
+        assert_eq!(ws.memos.len(), 2);
+        assert!(ws.sample_audio.is_none());
+        assert!(ws.active_memo().is_blank());
+
+        // Clearing again while blank does not add a 3rd memo
+        ws.clear_compose(105);
+        assert_eq!(ws.memos.len(), 2);
+    }
+
+    #[test]
+    fn synthetic_fixture_rewrite_normalizes_whitespace_and_respects_cancel_and_edits() {
+        assert_eq!(
+            fixture_rewrite("  hello\t\tworld\n\n  now  "),
+            "hello world now"
+        );
+
+        let mut ws = WorkspaceState::new(100);
+        ws.update_transcript("Alpha   beta".into(), 101);
+
+        let job = ws.begin_rewrite().unwrap();
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::Pending));
+        assert!(ws.cancel_rewrite());
+        assert!(ws.complete_rewrite(&job.job_id, 102).is_none());
+        assert_eq!(ws.active_memo().outputs.len(), 0);
+
+        let job2 = ws.begin_rewrite().unwrap();
+        ws.update_transcript("Alpha beta gamma".into(), 103);
+        assert!(ws.complete_rewrite(&job2.job_id, 104).is_none());
+        assert_eq!(ws.active_memo().outputs.len(), 0);
+        assert!(ws.status_notice.is_some());
+    }
+
+    #[test]
+    fn utf8_byte_limits_count_bytes_not_chars() {
+        let mut ws = WorkspaceState::new(100);
+        let over_transcript = "€".repeat(5_462);
+        assert!(over_transcript.chars().count() < FIXTURE_LIMITS.transcript_bytes);
+        assert!(utf8_byte_len(&over_transcript) > FIXTURE_LIMITS.transcript_bytes);
+
+        ws.update_transcript(over_transcript, 101);
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::TranscriptTooLarge));
+
+        ws.update_transcript("Short note".into(), 102);
+        let over_steering = "€".repeat(683);
+        ws.update_steering(over_steering, 103);
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::SteeringTooLarge));
+
+        ws.update_steering("Keep crisp".into(), 104);
+        assert_eq!(ws.rewrite_blocker(), None);
+    }
+
+    #[test]
+    fn custom_profile_crud_duplicate_and_deletion_resets_selection() {
+        let mut ws = WorkspaceState::new(100);
+
+        let created = ws
+            .create_custom_profile(ProfileInput {
+                id: None,
+                label: "Standup update".into(),
+                description: "Yesterday, today, blockers.".into(),
+                prompt: "Format as three bullet sections.".into(),
+                default_target: Some("primary".into()),
+            })
+            .expect("custom profile created");
+        assert_eq!(created.id, "standup-update");
+        assert!(!created.builtin);
+        assert_eq!(created.default_target.as_deref(), Some("primary"));
+
+        ws.select_profile(&created.id, 101);
+        assert_eq!(ws.active_memo().selected_profile_id, "standup-update");
+        assert_eq!(ws.compose_target().model, "llm.primary");
+
+        ws.update_custom_profile(
+            &created.id,
+            "Daily standup",
+            "Concise team update",
+            "Use Yesterday / Today / Blockers headings.",
+            Some("secondary".into()),
+        )
+        .expect("custom profile updated");
+        assert_eq!(ws.find_profile(&created.id).unwrap().label, "Daily standup");
+        assert_eq!(ws.compose_target().model, "llm.secondary");
+
+        let dup = ws.duplicate_profile("email").expect("duplicated email");
+        assert!(!dup.builtin);
+        assert_eq!(dup.label, "Email (custom)");
+        assert_ne!(dup.id, "email");
+
+        ws.delete_custom_profile(&created.id)
+            .expect("deleted custom profile");
+        assert_eq!(ws.active_memo().selected_profile_id, FREEFORM_PROFILE_ID);
+        assert_eq!(ws.compose_target().model, "llm.voice");
+    }
+
+    #[test]
+    fn settings_targets_and_credential_ref_reject_raw_secret_prefixes() {
+        let mut ws = WorkspaceState::new(100);
+
+        let targets = ws.all_targets();
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0].model, "llm.voice");
+        assert_eq!(targets[1].model, "llm.primary");
+        assert_eq!(targets[2].model, "llm.secondary");
+        assert!(ws.delete_custom_target("voice").is_err());
+
+        assert!(ws.update_connection(ConnectionMode::Scribe, "ftp://bad").is_err());
+        assert!(
+            ws.update_connection(ConnectionMode::Scribe, "https://scribe.example.test")
+                .is_ok()
+        );
+        assert_eq!(ws.settings.connection_mode, ConnectionMode::Scribe);
+
+        // Raw secret prefixes must be rejected
+        for bad in ["sk-live-example", "gho_example", "Bearer example"] {
+            assert!(validate_credential_ref(bad).is_err());
+            assert!(
+                ws.add_custom_target(TargetInput {
+                    label: "Blocked".into(),
+                    detail: "Should fail".into(),
+                    model: "model-x".into(),
+                    endpoint_url: "https://api.example.test/v1".into(),
+                    credential_ref: bad.into(),
+                })
+                .is_err()
+            );
+        }
+
+        // Non-secret credential_ref label is accepted cleanly
+        let added = ws
+            .add_custom_target(TargetInput {
+                label: "External Writer".into(),
+                detail: "OpenAI-compatible test endpoint".into(),
+                model: "gpt-4.1-mini".into(),
+                endpoint_url: "https://api.example.test/v1".into(),
+                credential_ref: "keychain:external-writer".into(),
+            })
+            .expect("custom target added");
+
+        assert_eq!(added.credential_ref, "keychain:external-writer");
+
+        ws.delete_custom_target(&added.id)
+            .expect("custom target deleted");
+        assert_eq!(ws.settings.default_target_id, DEFAULT_TARGET_ID);
+    }
+
+    #[test]
+    fn sample_audio_transcription_fills_empty_or_creates_candidate() {
+        let mut ws = WorkspaceState::new(100);
+        ws.load_sample_audio(101);
+        assert_eq!(ws.active_memo().origin, MemoOrigin::DesktopImport);
+        assert!(ws.transcribe_sample_audio(102));
+        assert_eq!(ws.active_memo().transcript, FIXTURE_TRANSCRIPT);
+        assert!(ws.candidate_transcript.is_none());
+
+        ws.update_transcript("My custom draft".into(), 103);
+        assert!(ws.transcribe_sample_audio(104));
+        assert!(ws.candidate_transcript.is_some());
+        assert_eq!(ws.active_memo().transcript, "My custom draft");
+
+        ws.keep_existing_transcript();
+        assert!(ws.candidate_transcript.is_none());
+        assert_eq!(ws.active_memo().transcript, "My custom draft");
+
+        assert!(ws.transcribe_sample_audio(105));
+        ws.accept_candidate(106);
+        assert_eq!(ws.active_memo().transcript, FIXTURE_TRANSCRIPT);
+    }
+
+    #[test]
+    fn history_search_and_relative_time_formatting() {
+        let mut ws = WorkspaceState::new(1_000);
+        ws.update_transcript("Quarterly budget review notes".into(), 1_001);
+        let first_id = ws.active_memo_id.clone();
+
+        ws.new_memo(2_000);
+        ws.update_transcript("Grocery list for Saturday".into(), 2_001);
+        assert_eq!(ws.memos.len(), 2);
+
+        ws.search_query = "budget".into();
+        let matches = ws.filtered_memos();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, first_id);
+
+        assert_eq!(format_relative_time(10_000, 30_000), "Just now");
+        assert_eq!(format_relative_time(0, 120_000), "2m ago");
+        assert_eq!(format_relative_time(0, 7_200_000), "2h ago");
+        assert_eq!(format_relative_time(0, 259_200_000), "3d ago");
+    }
+
+    #[test]
+    fn formatting_and_model_identity_helpers() {
+        assert_eq!(format_bytes(0), "0");
+        assert_eq!(format_bytes(999), "999");
+        assert_eq!(format_bytes(16384), "16,384");
+        assert_eq!(
+            RouteMode::Fixture.format_model_identity("fixture-v1"),
+            "Model: fixture-v1 (synthetic)"
+        );
+        assert_eq!(
+            RouteMode::Base.format_model_identity("llm.voice"),
+            "Model: llm.voice"
+        );
+        assert_eq!(
+            RouteMode::Personalized.format_model_identity("adapter-v2"),
+            "Model: adapter-v2"
+        );
+        assert_eq!(RouteMode::Personalized.label(), "Personalized model");
+        assert_eq!(MemoOrigin::DesktopMic.label(), "Mic");
+        assert_eq!(
+            MemoOrigin::DesktopMic.training_policy(),
+            TrainingPolicy::NonTrainingDefault
+        );
+    }
+
+    #[test]
+    fn slug_validation_and_credential_ref_handle_edge_cases() {
+        assert_eq!(validate_credential_ref("  ").unwrap(), "");
+        assert_eq!(
+            validate_credential_ref(" keychain:my-provider ").unwrap(),
+            "keychain:my-provider"
+        );
+        assert!(validate_credential_ref("key with spaces").is_err());
+
+        assert_eq!(
+            slugify_profile_label("  My Fancy Profile!!  "),
+            "my-fancy-profile"
+        );
+        assert_eq!(slugify_profile_label("!!!"), "custom-profile");
+        assert!(is_valid_slug("a_b-1"));
+        assert!(!is_valid_slug("-bad"));
+        assert!(!is_valid_slug(""));
+    }
+}

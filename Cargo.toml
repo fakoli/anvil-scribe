@@ -1,0 +1,14 @@
+[package]
+name = "anvil-scribe"
+version = "0.1.0"
+edition = "2024"
+description = "Anvil Scribe cross-platform desktop studio built with Rust and GPUI."
+
+[dependencies]
+gpui = "0.2.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSSharingService", "NSView", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSGeometry", "NSObject", "NSString"] }
+raw-window-handle = "0.6.2"
