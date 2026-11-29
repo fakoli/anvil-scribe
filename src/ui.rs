@@ -1255,7 +1255,12 @@ impl AnvilScribeApp {
                     let client = ScribeClient::new(&url_for_task, None)
                         .map_err(ConnectErr::Http)?
                         .with_bearer_token(bearer);
-                    client.healthz().map_err(ConnectErr::Http)?;
+                    // Path-mounted reverse proxies exposing only `/v1/memos` may return 404
+                    // on `/healthz`; fall through to `list_targets()` as the API probe.
+                    match client.healthz() {
+                        Ok(()) | Err(ScribeError::NotFound) => {}
+                        Err(err) => return Err(ConnectErr::Http(err)),
+                    }
                     let targets = client.list_targets().map_err(ConnectErr::Http)?;
                     let profiles = client.list_profiles().map_err(ConnectErr::Http)?;
                     let memo_page = client.list_memos(50, None).map_err(ConnectErr::Http)?;
