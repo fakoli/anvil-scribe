@@ -5,6 +5,7 @@ edition = "2024"
 description = "Anvil Scribe cross-platform desktop studio built with Rust and GPUI."
 
 [dependencies]
+cpal = "0.18.2"
 gpui = "0.2.2"
 reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -12,8 +13,12 @@ serde_json = "1.0.154"
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSSharingService", "NSView", "NSResponder"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSGeometry", "NSObject", "NSString"] }
 raw-window-handle = "0.6.2"
+security-framework = "3.7.0"

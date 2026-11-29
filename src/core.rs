@@ -208,6 +208,9 @@ pub fn validate_credential_ref(raw: &str) -> Result<String, &'static str> {
 pub struct ScribeSettings {
     pub connection_mode: ConnectionMode,
     pub server_url: String,
+    /// Optional non-secret OS Keychain reference label for server Bearer auth
+    /// (e.g. `"keychain:scribe-token"`). Never stores a raw secret or token.
+    pub server_auth_ref: String,
     /// App-level default model target ID used when a profile has no custom `default_target`.
     pub default_target_id: String,
     pub custom_targets: Vec<ModelTarget>,
@@ -218,6 +221,7 @@ impl Default for ScribeSettings {
         Self {
             connection_mode: ConnectionMode::Offline,
             server_url: String::new(),
+            server_auth_ref: String::new(),
             default_target_id: DEFAULT_TARGET_ID.to_string(),
             custom_targets: Vec::new(),
         }
@@ -657,6 +661,7 @@ impl MemoRecord {
 pub enum RewriteBlocker {
     Pending,
     Recording,
+    UploadingAudio,
     UnresolvedOutcome,
     EmptyTranscript,
     TranscriptTooLarge,
@@ -669,6 +674,7 @@ impl RewriteBlocker {
         match self {
             Self::Pending => "Rewriting. You can keep editing.",
             Self::Recording => "Recording in progress. Stop or cancel to rewrite.",
+            Self::UploadingAudio => "Uploading and transcribing audio\u{2026}",
             Self::UnresolvedOutcome => {
                 "New rewrites on this memo are paused because an earlier remote outcome is unknown. Use Reconcile."
             }
@@ -749,6 +755,8 @@ pub enum RecordingState {
         tick_index: usize,
         prior_transcript: String,
         live_preview: String,
+        /// Optional live RMS meter levels (`0..=100` per bar) from native microphone capture.
+        live_levels_pct: Option<[u8; 4]>,
     },
 }
 
@@ -821,6 +829,7 @@ pub struct WorkspaceState {
     pub search_query: String,
     pub last_error: Option<String>,
     pub pending_rewrite: Option<PendingRewrite>,
+    pub audio_upload_in_flight: bool,
     pub recording: RecordingState,
     pub sample_audio: Option<SampleAudio>,
     pub candidate_transcript: Option<CandidateTranscript>,
@@ -848,6 +857,7 @@ impl WorkspaceState {
             search_query: String::new(),
             last_error: None,
             pending_rewrite: None,
+            audio_upload_in_flight: false,
             recording: RecordingState::Idle,
             sample_audio: None,
             candidate_transcript: None,
@@ -923,12 +933,19 @@ impl WorkspaceState {
         self.last_error = Some(message);
     }
 
+    pub fn set_server_auth_ref(&mut self, raw_ref: &str) -> Result<String, &'static str> {
+        let valid = validate_credential_ref(raw_ref)?;
+        self.settings.server_auth_ref = valid.clone();
+        Ok(valid)
+    }
+
     pub fn disconnect_remote(&mut self) {
         self.connection_status = RemoteConnectionStatus::Offline;
         self.settings.connection_mode = ConnectionMode::Offline;
         self.remote_targets.clear();
         self.remote_send_confirmed_url = None;
         self.pending_rewrite = None;
+        self.audio_upload_in_flight = false;
         self.unresolved_jobs.clear();
         self.last_error = None;
         let active_prof = self.active_memo().selected_profile_id.clone();
@@ -960,6 +977,7 @@ impl WorkspaceState {
             self.remote_send_confirmed_url = None;
             self.unresolved_jobs.clear();
             self.pending_rewrite = None;
+            self.audio_upload_in_flight = false;
         }
         self.settings.connection_mode = ConnectionMode::Scribe;
         self.settings.server_url = server_url.clone();
@@ -1203,12 +1221,27 @@ impl WorkspaceState {
         }
     }
 
-    /// Deterministic 4-bar animated waveform heights (`0.25..=1.0`) for the active REC indicator.
+    /// 4-bar animated waveform heights (`0.18..=1.0`) for the active REC indicator.
+    ///
+    /// Uses live RMS levels when capturing from a native microphone, falling back to
+    /// deterministic animated bars in offline synthetic mode.
     pub fn recording_waveform_levels(&self) -> [f32; 4] {
-        let tick = match &self.recording {
+        let (tick, live) = match &self.recording {
             RecordingState::Idle => return [0.25, 0.25, 0.25, 0.25],
-            RecordingState::Recording { tick_index, .. } => *tick_index,
+            RecordingState::Recording {
+                tick_index,
+                live_levels_pct,
+                ..
+            } => (*tick_index, *live_levels_pct),
         };
+        if let Some(pct) = live {
+            return [
+                (pct[0] as f32 / 100.0).clamp(0.18, 1.0),
+                (pct[1] as f32 / 100.0).clamp(0.18, 1.0),
+                (pct[2] as f32 / 100.0).clamp(0.18, 1.0),
+                (pct[3] as f32 / 100.0).clamp(0.18, 1.0),
+            ];
+        }
         const FRAMES: [[f32; 4]; 6] = [
             [0.35, 0.85, 0.55, 0.30],
             [0.65, 0.45, 0.95, 0.50],
@@ -1228,7 +1261,7 @@ impl WorkspaceState {
     }
 
     pub fn workspace_locked(&self) -> bool {
-        self.pending_rewrite.is_some() || self.is_recording()
+        self.pending_rewrite.is_some() || self.is_recording() || self.audio_upload_in_flight
     }
 
     pub fn active_transcript_bytes(&self) -> usize {
@@ -1258,6 +1291,9 @@ impl WorkspaceState {
         if self.is_recording() {
             return Some(RewriteBlocker::Recording);
         }
+        if self.audio_upload_in_flight {
+            return Some(RewriteBlocker::UploadingAudio);
+        }
         if self.unresolved_jobs.contains_key(&memo.id) {
             return Some(RewriteBlocker::UnresolvedOutcome);
         }
@@ -1277,13 +1313,16 @@ impl WorkspaceState {
 
     /// Computes the live status icon, tone, and message shown at the bottom of the Source pane.
     pub fn source_status(&self) -> (&'static str, StatusTone, String) {
-        if self.is_recording() {
-            return (
-                "\u{25cf}",
-                StatusTone::Warning,
+        if let RecordingState::Recording {
+            live_levels_pct, ..
+        } = &self.recording
+        {
+            let msg = if live_levels_pct.is_some() {
+                "Listening \u{2014} live transcript preview. Stop to keep or Cancel to discard."
+            } else {
                 "Listening \u{2014} live transcript (synthetic preview). Stop to keep or Cancel to discard."
-                    .to_string(),
-            );
+            };
+            return ("\u{25cf}", StatusTone::Warning, msg.to_string());
         }
         if self.pending_rewrite.is_some() {
             return (
@@ -1565,9 +1604,10 @@ impl WorkspaceState {
     // -----------------------------------------------------------------------
     // Live recording & streaming transcript preview
 
-    /// Enters live recording state, snapshotting the prior transcript so Cancel can restore it.
+    /// Enters live recording state (offline synthetic preview), snapshotting the prior
+    /// transcript so Cancel can restore it.
     pub fn start_recording(&mut self) -> bool {
-        if self.pending_rewrite.is_some() || self.is_recording() {
+        if self.workspace_locked() {
             return false;
         }
         let prior_transcript = self.active_memo().transcript.clone();
@@ -1578,8 +1618,155 @@ impl WorkspaceState {
             tick_index: 0,
             prior_transcript,
             live_preview: String::new(),
+            live_levels_pct: None,
         };
         true
+    }
+
+    /// Enters native live-microphone recording state with live RMS metering enabled from tick 0.
+    pub fn start_live_mic_recording(&mut self) -> bool {
+        if !self.start_recording() {
+            return false;
+        }
+        if let RecordingState::Recording {
+            live_levels_pct, ..
+        } = &mut self.recording
+        {
+            *live_levels_pct = Some([20, 20, 20, 20]);
+        }
+        true
+    }
+
+    /// Restores a previously snapshotted transcript on a specific memo ID.
+    pub fn restore_memo_transcript(&mut self, memo_id: &str, prior_transcript: String, now: u64) {
+        if let Some(memo) = self.memos.iter_mut().find(|m| m.id == memo_id) {
+            if memo.transcript != prior_transcript {
+                memo.transcript = prior_transcript;
+                memo.source_revision = memo.source_revision.saturating_add(1);
+                memo.updated_at = now;
+            }
+        }
+    }
+
+    /// Completes a connected microphone upload by restoring the original memo's
+    /// `prior_transcript` before upserting and selecting the server-transcribed memo.
+    ///
+    /// - If recording started on a blank local memo, restoring `""` discards that blank
+    ///   placeholder cleanly so no duplicate preview ghost memo lingers in History.
+    /// - If recording started on an existing memo, its original transcript is preserved
+    ///   intact in History while the new server memo becomes active in Compose.
+    pub fn complete_remote_recording_memo(
+        &mut self,
+        original_memo_id: &str,
+        prior_transcript: String,
+        remote_memo: MemoRecord,
+        notice: String,
+        now: u64,
+    ) {
+        if original_memo_id != remote_memo.id {
+            self.restore_memo_transcript(original_memo_id, prior_transcript, now);
+            let orig_is_blank_local = self
+                .memos
+                .iter()
+                .find(|m| m.id == original_memo_id)
+                .is_some_and(|m| {
+                    m.remote_id.is_none()
+                        && m.transcript.trim().is_empty()
+                        && m.steering.trim().is_empty()
+                        && m.outputs.is_empty()
+                });
+            if orig_is_blank_local {
+                self.memos.retain(|m| m.id != original_memo_id);
+            }
+        }
+        self.upsert_remote_memo_and_select(remote_memo, notice);
+    }
+
+    /// Updates elapsed duration and live RMS waveform bars during native microphone capture.
+    pub fn update_live_recording_meter(&mut self, elapsed_ms: u64, levels: [f32; 4]) -> bool {
+        let RecordingState::Recording {
+            elapsed_ms: cur_elapsed,
+            tick_index,
+            live_levels_pct,
+            ..
+        } = &mut self.recording
+        else {
+            return false;
+        };
+        *cur_elapsed = elapsed_ms;
+        *tick_index = tick_index.saturating_add(1);
+        *live_levels_pct = Some([
+            (levels[0].clamp(0.0, 1.0) * 100.0).round() as u8,
+            (levels[1].clamp(0.0, 1.0) * 100.0).round() as u8,
+            (levels[2].clamp(0.0, 1.0) * 100.0).round() as u8,
+            (levels[3].clamp(0.0, 1.0) * 100.0).round() as u8,
+        ]);
+        true
+    }
+
+    /// Applies the latest trailing-window preview transcript returned by `/v1/memos/preview`.
+    pub fn set_live_preview_transcript(&mut self, text: &str, now: u64) -> bool {
+        let trimmed = text.trim();
+        let RecordingState::Recording { live_preview, .. } = &mut self.recording else {
+            return false;
+        };
+        if trimmed.is_empty() {
+            return true;
+        }
+        *live_preview = trimmed.to_string();
+        self.update_transcript(trimmed.to_string(), now);
+        true
+    }
+
+    /// Exits live recording state when handing off captured WAV bytes to `POST /v1/memos`,
+    /// returning `(prior_transcript, live_preview)` so error paths can restore cleanly.
+    pub fn finish_remote_recording_capture(&mut self) -> Option<(String, String)> {
+        let state = std::mem::take(&mut self.recording);
+        match state {
+            RecordingState::Recording {
+                prior_transcript,
+                live_preview,
+                ..
+            } => Some((prior_transcript, live_preview)),
+            RecordingState::Idle => None,
+        }
+    }
+
+    /// Inserts or updates a server-transcribed audio memo and selects it in Compose.
+    ///
+    /// Preserves any previous meaningful memo in History, while discarding an unsynced
+    /// blank Compose placeholder so History stays uncluttered.
+    pub fn upsert_remote_memo_and_select(&mut self, remote_memo: MemoRecord, notice: String) {
+        let active_is_blank_local = self
+            .memos
+            .iter()
+            .find(|m| m.id == self.active_memo_id)
+            .is_some_and(|m| {
+                m.remote_id.is_none()
+                    && m.transcript.trim().is_empty()
+                    && m.steering.trim().is_empty()
+                    && m.outputs.is_empty()
+            });
+        if active_is_blank_local && self.active_memo_id != remote_memo.id {
+            let old_id = self.active_memo_id.clone();
+            self.memos.retain(|m| m.id != old_id);
+        }
+
+        let target_id = remote_memo.id.clone();
+        let selected_profile = remote_memo.selected_profile_id.clone();
+        if let Some(slot) = self.memos.iter_mut().find(|m| {
+            m.id == target_id
+                || (m.remote_id.is_some() && m.remote_id == remote_memo.remote_id)
+        }) {
+            *slot = remote_memo;
+        } else {
+            self.memos.push(remote_memo);
+        }
+        self.active_memo_id = target_id;
+        self.compose_target_id = self.effective_target_for_profile(&selected_profile).id;
+        self.sample_audio = None;
+        self.candidate_transcript = None;
+        self.status_notice = Some((StatusTone::Success, notice));
     }
 
     /// Appends a streamed transcript chunk into the active recording preview and updates the
@@ -2984,5 +3171,102 @@ mod tests {
         assert!(ws.find_profile(&created.id).is_none());
         assert!(ws.find_profile("srv-prof-42").is_some());
         assert_eq!(ws.active_memo().selected_profile_id, "srv-prof-42");
+    }
+
+    #[test]
+    fn live_mic_meter_preview_audio_upload_lock_and_server_auth_ref() {
+        let mut ws = WorkspaceState::new(100);
+        // Server auth ref accepts non-secret keychain label and rejects raw keys.
+        assert_eq!(
+            ws.set_server_auth_ref("  keychain:scribe-token  ").unwrap(),
+            "keychain:scribe-token"
+        );
+        assert_eq!(ws.settings.server_auth_ref, "keychain:scribe-token");
+        assert!(ws.set_server_auth_ref("sk-raw-secret").is_err());
+
+        // Offline synthetic recording labels itself as synthetic preview.
+        assert!(ws.start_recording());
+        assert!(ws.source_status().2.contains("(synthetic preview)"));
+        assert!(ws.cancel_recording(100));
+
+        // Live mic recording labels itself as live preview from tick 0 and overrides waveform.
+        assert!(ws.start_live_mic_recording());
+        assert!(ws.source_status().2.contains("live transcript preview"));
+        assert!(!ws.source_status().2.contains("synthetic"));
+        assert!(ws.update_live_recording_meter(2_400, [0.25, 0.50, 0.75, 1.0]));
+        assert_eq!(ws.recording_elapsed_label().as_deref(), Some("0:02"));
+        let lv = ws.recording_waveform_levels();
+        assert!((lv[0] - 0.25).abs() < 0.02);
+        assert!((lv[3] - 1.0).abs() < 0.02);
+
+        // Trailing preview replaces live preview cleanly without duplicating phrases.
+        assert!(ws.set_live_preview_transcript("First pass", 101));
+        assert_eq!(ws.active_memo().transcript, "First pass");
+        assert!(ws.set_live_preview_transcript("First pass refined", 102));
+        assert_eq!(ws.active_memo().transcript, "First pass refined");
+
+        let (prior, preview) = ws.finish_remote_recording_capture().expect("capture state");
+        assert_eq!(prior, "");
+        assert_eq!(preview, "First pass refined");
+        assert!(!ws.is_recording());
+
+        // Audio upload lock blocks both new recordings and Rewrite (RewriteBlocker::UploadingAudio).
+        ws.audio_upload_in_flight = true;
+        assert!(ws.workspace_locked());
+        assert!(!ws.start_recording());
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::UploadingAudio));
+        ws.disconnect_remote();
+        assert!(!ws.audio_upload_in_flight);
+
+        // Case A: Recording from a blank local memo with live preview leaves ZERO ghost duplicate.
+        let mut blank_ws = WorkspaceState::new(200);
+        let blank_id = blank_ws.active_memo_id.clone();
+        assert!(blank_ws.start_live_mic_recording());
+        assert!(blank_ws.set_live_preview_transcript("Live preview snippet", 201));
+        let (blank_prior, _) = blank_ws.finish_remote_recording_capture().unwrap();
+        assert_eq!(blank_prior, "");
+        let mut srv_a = MemoRecord::empty("srv-mic-9", 202, MemoOrigin::DesktopMic);
+        srv_a.remote_id = Some("srv-mic-9".into());
+        srv_a.remote_revision = 1;
+        srv_a.transcript = "Server transcribed memo".into();
+        srv_a.raw_transcript = "Server transcribed memo".into();
+        blank_ws.complete_remote_recording_memo(
+            &blank_id,
+            blank_prior,
+            srv_a,
+            "Transcribed.".into(),
+            202,
+        );
+        assert_eq!(blank_ws.active_memo_id, "srv-mic-9");
+        assert_eq!(blank_ws.memos.len(), 1);
+
+        // Case B: Recording while viewing an existing memo preserves its original transcript in History.
+        let mut existing_ws = WorkspaceState::new(300);
+        let orig_id = existing_ws.active_memo_id.clone();
+        existing_ws.update_transcript("Original important note".into(), 301);
+        assert!(existing_ws.start_live_mic_recording());
+        assert!(existing_ws.set_live_preview_transcript("Live mic preview text", 302));
+        let (orig_prior, _) = existing_ws.finish_remote_recording_capture().unwrap();
+        assert_eq!(orig_prior, "Original important note");
+        let mut srv_b = MemoRecord::empty("srv-mic-10", 303, MemoOrigin::DesktopMic);
+        srv_b.remote_id = Some("srv-mic-10".into());
+        srv_b.remote_revision = 1;
+        srv_b.transcript = "Final server mic transcript".into();
+        srv_b.raw_transcript = "Final server mic transcript".into();
+        existing_ws.complete_remote_recording_memo(
+            &orig_id,
+            orig_prior,
+            srv_b,
+            "Transcribed.".into(),
+            303,
+        );
+        assert_eq!(existing_ws.active_memo_id, "srv-mic-10");
+        assert_eq!(existing_ws.memos.len(), 2);
+        let restored = existing_ws
+            .memos
+            .iter()
+            .find(|m| m.id == orig_id)
+            .expect("original memo preserved in History");
+        assert_eq!(restored.transcript, "Original important note");
     }
 }

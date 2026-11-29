@@ -4,8 +4,10 @@
 //! vibrancy (`WindowBackgroundAppearance::Blurred`) and opaque fallback on
 //! Linux/Windows.
 
+mod audio;
 mod core;
 mod icons;
+mod keychain;
 mod scribe_client;
 mod share;
 mod text_input;

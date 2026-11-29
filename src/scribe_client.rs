@@ -515,6 +515,15 @@ pub struct ScribeClient {
     process_client: Client,
 }
 
+impl Drop for ScribeClient {
+    fn drop(&mut self) {
+        if let Some(token) = self.auth_bearer.take() {
+            let mut bytes = token.into_bytes();
+            bytes.fill(0);
+        }
+    }
+}
+
 impl fmt::Debug for ScribeClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScribeClient")
@@ -564,8 +573,30 @@ impl ScribeClient {
         })
     }
 
+    #[allow(dead_code)]
     pub fn base_url_str(&self) -> &str {
         self.base_url.as_str()
+    }
+
+    /// Returns a copy of this client configured with an optional Bearer token.
+    ///
+    /// Zeroes any previous token buffer and the incoming untrimmed buffer before dropping.
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        if let Some(prev) = self.auth_bearer.take() {
+            let mut prev_bytes = prev.into_bytes();
+            prev_bytes.fill(0);
+        }
+        self.auth_bearer = token.and_then(|raw| {
+            let trimmed = raw.trim().to_string();
+            let mut raw_bytes = raw.into_bytes();
+            raw_bytes.fill(0);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        self
     }
 
     fn endpoint(&self, segments: &[&str]) -> Result<Url, ScribeError> {
@@ -978,6 +1009,128 @@ impl ScribeClient {
         let url = self.endpoint(&["v1", "memos", memo_id, "outputs", output_id])?;
         self.send_empty(self.standard_client.delete(url))
     }
+
+    /// `POST /v1/memos/preview` (`multipart/form-data`, part `audio`).
+    ///
+    /// Returns the live preview transcript string for a trailing recording window.
+    pub fn preview_audio(
+        &self,
+        filename: &str,
+        content_type: &str,
+        audio_bytes: &[u8],
+    ) -> Result<String, ScribeError> {
+        #[derive(Deserialize)]
+        struct PreviewResp {
+            #[serde(default)]
+            transcript: String,
+        }
+        let (header_ct, body) = build_audio_multipart(filename, content_type, audio_bytes, &[])?;
+        let url = self.endpoint(&["v1", "memos", "preview"])?;
+        let resp: PreviewResp = self.send_json(
+            self.standard_client
+                .post(url)
+                .header(CONTENT_TYPE, header_ct)
+                .body(body),
+            false,
+        )?;
+        Ok(resp.transcript)
+    }
+
+    /// `POST /v1/memos` (`multipart/form-data`, parts `audio`, `durationMs`, `origin`).
+    ///
+    /// Uploads a captured microphone recording (`MemoOrigin::DesktopMic`) or imported
+    /// WAV/Ogg file (`MemoOrigin::DesktopImport`) for server transcription.
+    pub fn upload_audio_memo(
+        &self,
+        filename: &str,
+        content_type: &str,
+        audio_bytes: &[u8],
+        duration_ms: u32,
+        origin: MemoOrigin,
+    ) -> Result<RemoteMemo, ScribeError> {
+        let duration_str = duration_ms.to_string();
+        let origin_str = origin_wire_str(origin);
+        let (header_ct, body) = build_audio_multipart(
+            filename,
+            content_type,
+            audio_bytes,
+            &[("durationMs", &duration_str), ("origin", origin_str)],
+        )?;
+        let url = self.endpoint(&["v1", "memos"])?;
+        self.send_json(
+            self.process_client
+                .post(url)
+                .header(CONTENT_TYPE, header_ct)
+                .body(body),
+            false,
+        )
+    }
+}
+
+fn sanitize_multipart_filename(raw: &str, content_type: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        .take(96)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        if content_type == "audio/ogg" {
+            "audio.ogg".to_string()
+        } else {
+            "audio.wav".to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds a pure-Rust RFC 2046 `multipart/form-data` body for Anvil Scribe audio endpoints.
+fn build_audio_multipart(
+    filename: &str,
+    content_type: &str,
+    audio_bytes: &[u8],
+    extra_fields: &[(&str, &str)],
+) -> Result<(String, Vec<u8>), ScribeError> {
+    if audio_bytes.is_empty() {
+        return Err(ScribeError::BadRequest);
+    }
+    if content_type != "audio/wav" && content_type != "audio/ogg" {
+        return Err(ScribeError::BadRequest);
+    }
+    let safe_filename = sanitize_multipart_filename(filename, content_type);
+    let boundary = format!("anvil-scribe-{}", uuid::Uuid::new_v4().simple());
+
+    let mut body = Vec::with_capacity(audio_bytes.len() + 512);
+    // Audio file part
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"audio\"; filename=\"{safe_filename}\"\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+    body.extend_from_slice(audio_bytes);
+    body.extend_from_slice(b"\r\n");
+
+    // Additional text fields
+    for (name, value) in extra_fields {
+        if name.contains(['\r', '\n', '"']) || value.contains(['\r', '\n']) {
+            return Err(ScribeError::BadRequest);
+        }
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let header_ct = format!("multipart/form-data; boundary={boundary}");
+    Ok((header_ct, body))
 }
 
 #[cfg(test)]
@@ -994,6 +1147,7 @@ mod tests {
         target: String,
         headers: HashMap<String, String>,
         body: String,
+        raw_body: Vec<u8>,
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> Option<ParsedHttpReq> {
@@ -1036,6 +1190,7 @@ mod tests {
             target,
             headers,
             body,
+            raw_body: body_bytes,
         })
     }
 
@@ -1365,6 +1520,148 @@ mod tests {
             Err(ScribeError::UnknownOutcome)
         );
         assert_eq!(client.list_targets(), Err(ScribeError::InvalidResponse));
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hermetic_loopback_multipart_preview_and_audio_upload() {
+        let wav_bytes = crate::audio::encode_pcm16_wav(&[120i16, -240, 360, -480]);
+        let expected_wav = wav_bytes.clone();
+
+        let (base_url, handle) = spawn_mock_server(3, move |req, stream| {
+            let ct = req
+                .headers
+                .get("content-type")
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                ct.starts_with("multipart/form-data; boundary=anvil-scribe-"),
+                "unexpected content-type: {ct}"
+            );
+            let boundary = ct
+                .split("boundary=")
+                .nth(1)
+                .expect("boundary")
+                .to_string();
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer synthetic-test-token")
+            );
+            assert!(
+                req.raw_body
+                    .windows(expected_wav.len())
+                    .any(|w| w == expected_wav.as_slice()),
+                "multipart body missing exact WAV bytes"
+            );
+            assert!(
+                req.body
+                    .ends_with(&format!("--{boundary}--\r\n")),
+                "missing closing multipart boundary"
+            );
+
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/memos/preview") => {
+                    assert!(req.body.contains("name=\"audio\"; filename=\"preview.wav\""));
+                    assert!(req.body.contains("Content-Type: audio/wav\r\n\r\n"));
+                    write_http_response(
+                        stream,
+                        "200 OK",
+                        r#"{"transcript":"Live preview voice note"}"#,
+                    );
+                }
+                ("POST", "/v1/memos") if req.body.contains("desktop_mic") => {
+                    assert!(req.body.contains("name=\"audio\"; filename=\"recording.wav\""));
+                    assert!(req.body.contains("name=\"durationMs\"\r\n\r\n2400\r\n"));
+                    assert!(req.body.contains("name=\"origin\"\r\n\r\ndesktop_mic\r\n"));
+                    write_http_response(
+                        stream,
+                        "201 Created",
+                        r#"{
+                            "id":"srv-mic-1",
+                            "origin":"desktop_mic",
+                            "training_policy":"eligible_personal_voice",
+                            "created_at":1700000010000,
+                            "updated_at":1700000010000,
+                            "raw_transcript":"Captured mic transcript",
+                            "transcript":"Captured mic transcript",
+                            "revision":1,
+                            "outputs":[]
+                        }"#,
+                    );
+                }
+                ("POST", "/v1/memos") if req.body.contains("desktop_import") => {
+                    assert!(req.body.contains("name=\"audio\"; filename=\"clip.wav\""));
+                    assert!(req.body.contains("name=\"durationMs\"\r\n\r\n1500\r\n"));
+                    assert!(req.body.contains("name=\"origin\"\r\n\r\ndesktop_import\r\n"));
+                    write_http_response(
+                        stream,
+                        "201 Created",
+                        r#"{
+                            "id":"srv-imp-1",
+                            "origin":"desktop_import",
+                            "training_policy":"eligible_personal_voice",
+                            "created_at":1700000011000,
+                            "updated_at":1700000011000,
+                            "raw_transcript":"Imported file transcript",
+                            "transcript":"Imported file transcript",
+                            "revision":1,
+                            "outputs":[]
+                        }"#,
+                    );
+                }
+                _ => write_http_response(stream, "404 Not Found", "{}"),
+            }
+        });
+
+        let client = ScribeClient::new(&base_url, None)
+            .expect("client")
+            .with_bearer_token(Some("synthetic-test-token".to_string()));
+
+        let preview = client
+            .preview_audio("preview.wav", "audio/wav", &wav_bytes)
+            .expect("preview");
+        assert_eq!(preview, "Live preview voice note");
+
+        let mic_memo = client
+            .upload_audio_memo(
+                "recording.wav",
+                "audio/wav",
+                &wav_bytes,
+                2400,
+                MemoOrigin::DesktopMic,
+            )
+            .expect("mic upload");
+        assert_eq!(mic_memo.id, "srv-mic-1");
+        assert_eq!(mic_memo.origin, "desktop_mic");
+
+        let nested_name = ["folder", "clip.wav"].join("/");
+        let import_memo = client
+            .upload_audio_memo(
+                &nested_name,
+                "audio/wav",
+                &wav_bytes,
+                1500,
+                MemoOrigin::DesktopImport,
+            )
+            .expect("import upload");
+        assert_eq!(import_memo.id, "srv-imp-1");
+        assert_eq!(import_memo.origin, "desktop_import");
+        let win_name = ["folder", "clip.wav"].join("\\");
+        assert_eq!(
+            sanitize_multipart_filename(&win_name, "audio/wav"),
+            "clip.wav"
+        );
+
+        // Invalid content-type or empty bytes fail locally with BadRequest without network.
+        assert_eq!(
+            client.preview_audio("bad.mp3", "audio/mpeg", &wav_bytes),
+            Err(ScribeError::BadRequest)
+        );
+        assert_eq!(
+            client.upload_audio_memo("empty.wav", "audio/wav", &[], 0, MemoOrigin::DesktopMic),
+            Err(ScribeError::BadRequest)
+        );
 
         handle.join().unwrap();
     }

@@ -93,6 +93,23 @@ pub struct TextInput {
 
 impl EventEmitter<TextInputEvent> for TextInput {}
 
+fn zero_string(s: &mut String) {
+    // SAFETY: filling an owned String's UTF-8 buffer with 0x00 bytes produces valid
+    // UTF-8 (NUL bytes), and we immediately reset the string length to 0.
+    unsafe {
+        s.as_bytes_mut().fill(0);
+    }
+    s.clear();
+}
+
+impl Drop for TextInput {
+    fn drop(&mut self) {
+        if self.masked {
+            zero_string(&mut self.content);
+        }
+    }
+}
+
 impl TextInput {
     pub fn new(
         id: impl Into<SharedString>,
@@ -151,6 +168,9 @@ impl TextInput {
         if self.content == next {
             return;
         }
+        if self.masked {
+            zero_string(&mut self.content);
+        }
         self.content = next;
         let len = self.content.len();
         self.selected_range = len..len;
@@ -160,7 +180,9 @@ impl TextInput {
     }
 
     fn emit_changed(&mut self, cx: &mut Context<Self>) {
-        cx.emit(TextInputEvent::Changed(self.content.clone()));
+        if !self.masked {
+            cx.emit(TextInputEvent::Changed(self.content.clone()));
+        }
     }
 
     fn cursor_offset(&self) -> usize {
@@ -494,6 +516,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
+        if self.masked {
+            let bullet_count = self.content[range].chars().count();
+            return Some("\u{2022}".repeat(bullet_count));
+        }
         Some(self.content[range].to_string())
     }
 
@@ -536,7 +562,7 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let clean: String = if self.multiline {
+        let mut clean: String = if self.multiline {
             new_text.replace("\r\n", "\n")
         } else {
             new_text.replace(['\r', '\n'], " ")
@@ -549,9 +575,15 @@ impl EntityInputHandler for TextInput {
         updated.push_str(&self.content[..start]);
         updated.push_str(&clean);
         updated.push_str(&self.content[end..]);
-        self.content = updated;
-
         let next_pos = start + clean.len();
+        if self.masked {
+            let mut old = std::mem::replace(&mut self.content, updated);
+            zero_string(&mut old);
+            zero_string(&mut clean);
+        } else {
+            self.content = updated;
+        }
+
         self.selected_range = next_pos..next_pos;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -581,7 +613,12 @@ impl EntityInputHandler for TextInput {
         updated.push_str(&self.content[..start]);
         updated.push_str(new_text);
         updated.push_str(&self.content[end..]);
-        self.content = updated;
+        if self.masked {
+            let mut old = std::mem::replace(&mut self.content, updated);
+            zero_string(&mut old);
+        } else {
+            self.content = updated;
+        }
 
         if !new_text.is_empty() {
             self.marked_range = Some(start..start + new_text.len());

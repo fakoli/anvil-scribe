@@ -13,23 +13,28 @@
 //! - Two-pane macOS / Antigravity **Settings** (`General`, `Models`, `Display`, `About`).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corner, Div, Entity, FocusHandle,
-    Focusable, FontWeight, Hsla, IntoElement, KeyBinding, MouseButton, SharedString, Subscription,
-    Timer, Window, actions, anchored, canvas, deferred, div, fill, point, prelude::*, px, rems,
-    size,
+    Focusable, FontWeight, Hsla, IntoElement, KeyBinding, MouseButton, PathPromptOptions,
+    SharedString, Subscription, Timer, Window, actions, anchored, canvas, deferred, div, fill,
+    point, prelude::*, px, rems, size,
 };
 
+use crate::audio::{AudioError, LiveMicCapture, inspect_audio_file};
 use crate::core::{
     ConnectionMode, DEFAULT_SCALE_INDEX, FIXTURE_IDENTITY, FIXTURE_LIMITS, FREEFORM_PROFILE_ID,
     MemoOrigin, ProfileInput, RemoteConnectionStatus, RewriteBlocker, RouteMode, StatusTone,
     TEXT_SCALES, TargetInput, UnresolvedJob, WorkspaceState, compose_rewrite_steering,
-    format_bytes, format_relative_time,
+    format_bytes, format_relative_time, validate_credential_ref,
 };
 use crate::icons::{Icon, icon};
-use crate::scribe_client::{RemoteJobStatus, ScribeClient, ScribeError, origin_wire_str};
+use crate::keychain;
+use crate::scribe_client::{
+    RemoteJobStatus, ScribeClient, ScribeError, origin_wire_str, validate_server_url,
+};
 use crate::share::{ShareOutcome, share_text};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{Theme, ThemeMode};
@@ -140,12 +145,53 @@ fn mono_font_family() -> &'static str {
 }
 
 #[derive(Clone, Debug)]
-struct PendingSendRequest {
-    memo_id: String,
-    profile_id: String,
-    target_id: String,
-    steering: String,
-    from_history: bool,
+enum PendingSendRequest {
+    Rewrite {
+        memo_id: String,
+        profile_id: String,
+        target_id: String,
+        steering: String,
+        from_history: bool,
+    },
+    StartLiveMic,
+    ImportAudioFile {
+        path: PathBuf,
+        label: String,
+    },
+}
+
+impl PendingSendRequest {
+    fn is_compose_for(&self, active_memo_id: &str) -> bool {
+        match self {
+            Self::Rewrite {
+                memo_id,
+                from_history,
+                ..
+            } => !*from_history && memo_id == active_memo_id,
+            Self::StartLiveMic | Self::ImportAudioFile { .. } => true,
+        }
+    }
+
+    fn is_history(&self) -> bool {
+        matches!(self, Self::Rewrite { from_history: true, .. })
+    }
+
+    fn compose_prompt(&self, server_url: &str) -> (String, String) {
+        match self {
+            Self::Rewrite { .. } => (
+                format!("Send transcript to {server_url}?"),
+                "Your transcript and steering will be sent to this Anvil Scribe server. This session will not ask again for this server.".to_string(),
+            ),
+            Self::StartLiveMic => (
+                format!("Send microphone audio to {server_url}?"),
+                "Live microphone audio will be streamed for preview and uploaded for transcription on this Anvil Scribe server. This session will not ask again for this server.".to_string(),
+            ),
+            Self::ImportAudioFile { label, .. } => (
+                format!("Upload {label} to {server_url}?"),
+                "The selected audio file will be uploaded to this Anvil Scribe server for transcription. This session will not ask again for this server.".to_string(),
+            ),
+        }
+    }
 }
 
 pub struct AnvilScribeApp {
@@ -162,8 +208,10 @@ pub struct AnvilScribeApp {
     ruled_paper: bool,
     open_menu: OpenMenu,
 
-    // Recording loop generation guard & brief copy-check flash token
+    // Recording loop generation guard, optional native mic stream & brief copy-check flash token
     recording_session_gen: u64,
+    live_mic: Option<LiveMicCapture>,
+    live_preview_in_flight: bool,
     copied_flash_key: Option<String>,
     copied_flash_gen: u64,
 
@@ -193,6 +241,11 @@ pub struct AnvilScribeApp {
     // Settings view state & form inputs
     draft_conn_mode: ConnectionMode,
     server_url_input: Entity<TextInput>,
+    server_auth_ref_input: Entity<TextInput>,
+    keychain_panel_open: bool,
+    keychain_ref_input: Entity<TextInput>,
+    keychain_secret_input: Entity<TextInput>,
+    keychain_feedback: Option<(StatusTone, String)>,
     adding_model: bool,
     model_label_input: Entity<TextInput>,
     model_id_input: Entity<TextInput>,
@@ -294,6 +347,40 @@ impl AnvilScribeApp {
                 cx,
             )
         });
+        let server_auth_ref_input = cx.new(|cx| {
+            TextInput::new(
+                "server-auth-ref-input",
+                "e.g. keychain:scribe-token (optional, non-secret)",
+                false,
+                1,
+                0.875,
+                theme,
+                cx,
+            )
+        });
+        let keychain_ref_input = cx.new(|cx| {
+            TextInput::new(
+                "keychain-ref-input",
+                "e.g. keychain:scribe-token",
+                false,
+                1,
+                0.875,
+                theme,
+                cx,
+            )
+        });
+        let keychain_secret_input = cx.new(|cx| {
+            TextInput::new(
+                "keychain-secret-input",
+                "Paste bearer token or API key (cleared after save)",
+                false,
+                1,
+                0.875,
+                theme,
+                cx,
+            )
+            .with_masked(true)
+        });
         let model_label_input = cx.new(|cx| {
             TextInput::new(
                 "model-label-input",
@@ -391,6 +478,8 @@ impl AnvilScribeApp {
             ruled_paper: true,
             open_menu: OpenMenu::None,
             recording_session_gen: 0,
+            live_mic: None,
+            live_preview_in_flight: false,
             copied_flash_key: None,
             copied_flash_gen: 0,
             page_feedback: None,
@@ -409,6 +498,11 @@ impl AnvilScribeApp {
             profile_desc_input,
             profile_prompt_input,
             server_url_input,
+            server_auth_ref_input,
+            keychain_panel_open: false,
+            keychain_ref_input,
+            keychain_secret_input,
+            keychain_feedback: None,
             adding_model: false,
             model_label_input,
             model_id_input,
@@ -442,6 +536,9 @@ impl AnvilScribeApp {
             &self.profile_desc_input,
             &self.profile_prompt_input,
             &self.server_url_input,
+            &self.server_auth_ref_input,
+            &self.keychain_ref_input,
+            &self.keychain_secret_input,
             &self.model_label_input,
             &self.model_id_input,
             &self.model_endpoint_input,
@@ -484,10 +581,24 @@ impl AnvilScribeApp {
     }
 
     // -----------------------------------------------------------------------
-    // Live recording & streaming transcript preview
+    // Live recording, streaming transcript preview & native audio import
 
     fn start_live_recording(&mut self, cx: &mut Context<Self>) {
         self.open_menu = OpenMenu::None;
+        if self.workspace.workspace_locked() {
+            return;
+        }
+        if self.active_remote_client().is_some() {
+            if self.workspace.needs_first_send_confirmation() {
+                self.pending_send_confirm = Some(PendingSendRequest::StartLiveMic);
+                cx.notify();
+                return;
+            }
+            self.begin_remote_live_mic(cx);
+            return;
+        }
+
+        // Offline mode: strictly synthetic live-preview timer, zero audio hardware access.
         if !self.workspace.start_recording() {
             return;
         }
@@ -525,8 +636,238 @@ impl AnvilScribeApp {
         .detach();
     }
 
+    fn begin_remote_live_mic(&mut self, cx: &mut Context<Self>) {
+        let Some((client, remote_gen)) = self.active_remote_client() else {
+            return;
+        };
+        if self.workspace.workspace_locked() {
+            return;
+        }
+        let capture = match LiveMicCapture::start() {
+            Ok(cap) => cap,
+            Err(err) => {
+                self.workspace.status_notice =
+                    Some((StatusTone::Warning, err.user_message().to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        if !self.workspace.start_live_mic_recording() {
+            capture.cancel();
+            return;
+        }
+        self.live_mic = Some(capture);
+        self.live_preview_in_flight = false;
+        let rec_color = self.theme().bad;
+        self.transcript_input
+            .update(cx, |ti, cx| ti.set_border_override(Some(rec_color), cx));
+        cx.notify();
+
+        let rec_gen = self.recording_session_gen.wrapping_add(1);
+        self.recording_session_gen = rec_gen;
+
+        cx.spawn(async move |weak, cx| {
+            let mut meter_ticks: usize = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                meter_ticks = meter_ticks.wrapping_add(1);
+
+                let step = weak
+                    .update(cx, |this, cx| {
+                        if this.recording_session_gen != rec_gen
+                            || this.remote_session_gen != remote_gen
+                            || !this.workspace.is_recording()
+                        {
+                            return (false, None);
+                        }
+                        let Some(mic) = this.live_mic.as_ref() else {
+                            return (false, None);
+                        };
+                        if let Some(stream_err) = mic.take_stream_error() {
+                            if let Some(cap) = this.live_mic.take() {
+                                cap.cancel();
+                            }
+                            this.recording_session_gen =
+                                this.recording_session_gen.wrapping_add(1);
+                            this.live_preview_in_flight = false;
+                            let _ = this.workspace.cancel_recording(unix_now_ms());
+                            this.workspace.status_notice = Some((
+                                StatusTone::Warning,
+                                stream_err.user_message().to_string(),
+                            ));
+                            this.transcript_input
+                                .update(cx, |ti, cx| ti.set_border_override(None, cx));
+                            this.sync_active_memo_to_inputs(cx);
+                            cx.notify();
+                            return (false, None);
+                        }
+
+                        let levels = mic.levels();
+                        let elapsed = mic.elapsed_ms();
+                        let capped = mic.is_capped();
+                        this.workspace.update_live_recording_meter(elapsed, levels);
+
+                        let preview_wav = if !capped
+                            && meter_ticks % 17 == 0
+                            && !this.live_preview_in_flight
+                        {
+                            let wav = mic.trailing_preview_wav(20);
+                            if wav.is_some() {
+                                this.live_preview_in_flight = true;
+                            }
+                            wav
+                        } else {
+                            None
+                        };
+
+                        if capped {
+                            this.stop_live_recording(cx);
+                            return (false, None);
+                        }
+                        cx.notify();
+                        (true, preview_wav)
+                    })
+                    .unwrap_or((false, None));
+
+                if let Some(wav) = step.1 {
+                    let preview_client = client.clone();
+                    let preview_weak = weak.clone();
+                    cx.spawn(async move |cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                preview_client.preview_audio("preview.wav", "audio/wav", &wav)
+                            })
+                            .await;
+                        let _ = preview_weak.update(cx, |this, cx| {
+                            if this.recording_session_gen != rec_gen
+                                || this.remote_session_gen != remote_gen
+                            {
+                                return;
+                            }
+                            this.live_preview_in_flight = false;
+                            if !this.workspace.is_recording() {
+                                return;
+                            }
+                            if let Ok(transcript) = res {
+                                this.workspace
+                                    .set_live_preview_transcript(&transcript, unix_now_ms());
+                                this.sync_active_memo_to_inputs(cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+
+                if !step.0 {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn stop_live_recording(&mut self, cx: &mut Context<Self>) {
         self.recording_session_gen = self.recording_session_gen.wrapping_add(1);
+        self.live_preview_in_flight = false;
+
+        if let Some(capture) = self.live_mic.take() {
+            let captured = capture.finish();
+            self.transcript_input
+                .update(cx, |ti, cx| ti.set_border_override(None, cx));
+            let recording_memo_id = self.workspace.active_memo_id.clone();
+            let prior_and_preview = self.workspace.finish_remote_recording_capture();
+
+            let (wav_bytes, duration_ms) = match captured {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some((prior, _preview)) = prior_and_preview {
+                        self.workspace
+                            .restore_memo_transcript(&recording_memo_id, prior, unix_now_ms());
+                    }
+                    self.workspace.status_notice =
+                        Some((StatusTone::Info, err.user_message().to_string()));
+                    self.sync_active_memo_to_inputs(cx);
+                    cx.notify();
+                    return;
+                }
+            };
+
+            let Some((client, remote_gen)) = self.active_remote_client() else {
+                if let Some((prior, _preview)) = prior_and_preview {
+                    self.workspace
+                        .restore_memo_transcript(&recording_memo_id, prior, unix_now_ms());
+                }
+                self.sync_active_memo_to_inputs(cx);
+                cx.notify();
+                return;
+            };
+
+            self.workspace.audio_upload_in_flight = true;
+            self.workspace.status_notice = Some((
+                StatusTone::Info,
+                "Transcribing recording on Anvil Scribe\u{2026}".to_string(),
+            ));
+            cx.notify();
+
+            let (prior_for_restore, preview_text) = prior_and_preview.unwrap_or_default();
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        client.upload_audio_memo(
+                            "recording.wav",
+                            "audio/wav",
+                            &wav_bytes,
+                            duration_ms,
+                            MemoOrigin::DesktopMic,
+                        )
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.remote_session_gen != remote_gen {
+                        return;
+                    }
+                    this.workspace.audio_upload_in_flight = false;
+                    match res {
+                        Ok(remote_memo) => {
+                            this.workspace.complete_remote_recording_memo(
+                                &recording_memo_id,
+                                prior_for_restore,
+                                remote_memo.into_memo_record(),
+                                "Recording transcribed by Anvil Scribe. Review or rewrite when ready."
+                                    .to_string(),
+                                unix_now_ms(),
+                            );
+                            this.sync_active_memo_to_inputs(cx);
+                        }
+                        Err(err) => {
+                            // Always preserve an existing memo's original transcript on failure;
+                            // if started from a blank memo, keep any live preview text or restore blank.
+                            if !prior_for_restore.trim().is_empty()
+                                || preview_text.trim().is_empty()
+                            {
+                                this.workspace.restore_memo_transcript(
+                                    &recording_memo_id,
+                                    prior_for_restore,
+                                    unix_now_ms(),
+                                );
+                            }
+                            this.workspace.status_notice =
+                                Some((StatusTone::Warning, err.user_message().to_string()));
+                            this.sync_active_memo_to_inputs(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         if self.workspace.stop_recording(unix_now_ms()) {
             self.transcript_input
                 .update(cx, |ti, cx| ti.set_border_override(None, cx));
@@ -537,12 +878,277 @@ impl AnvilScribeApp {
 
     fn cancel_live_recording(&mut self, cx: &mut Context<Self>) {
         self.recording_session_gen = self.recording_session_gen.wrapping_add(1);
+        self.live_preview_in_flight = false;
+        if let Some(capture) = self.live_mic.take() {
+            capture.cancel();
+        }
         if self.workspace.cancel_recording(unix_now_ms()) {
             self.transcript_input
                 .update(cx, |ti, cx| ti.set_border_override(None, cx));
             self.sync_active_memo_to_inputs(cx);
             cx.notify();
         }
+    }
+
+    fn trigger_audio_import(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = OpenMenu::None;
+        if self.workspace.workspace_locked() {
+            return;
+        }
+        let Some((_client, session_gen)) = self.active_remote_client() else {
+            // Offline mode keeps the synthetic sample WAV workflow unchanged.
+            self.workspace.load_sample_audio(unix_now_ms());
+            cx.notify();
+            return;
+        };
+
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose WAV or Ogg audio".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let chosen = match rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let Some(path) = chosen else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if this.remote_session_gen != session_gen
+                    || this.active_remote_client().is_none()
+                    || this.workspace.workspace_locked()
+                {
+                    return;
+                }
+                if this.workspace.needs_first_send_confirmation() {
+                    let label = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("selected audio")
+                        .to_string();
+                    this.pending_send_confirm =
+                        Some(PendingSendRequest::ImportAudioFile { path, label });
+                    cx.notify();
+                    return;
+                }
+                this.dispatch_audio_file_import(path, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_audio_file_import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some((client, session_gen)) = self.active_remote_client() else {
+            return;
+        };
+        if self.workspace.workspace_locked() {
+            return;
+        }
+
+        self.workspace.audio_upload_in_flight = true;
+        self.workspace.status_notice = Some((
+            StatusTone::Info,
+            "Uploading and transcribing audio file\u{2026}".to_string(),
+        ));
+        cx.notify();
+
+        enum ImportErr {
+            Audio(AudioError),
+            Http(ScribeError),
+        }
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let payload = inspect_audio_file(&path).map_err(ImportErr::Audio)?;
+                    let filename = payload.filename.clone();
+                    let remote_memo = client
+                        .upload_audio_memo(
+                            &payload.filename,
+                            payload.content_type,
+                            &payload.bytes,
+                            payload.duration_ms,
+                            MemoOrigin::DesktopImport,
+                        )
+                        .map_err(ImportErr::Http)?;
+                    Ok::<_, ImportErr>((filename, remote_memo))
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.remote_session_gen != session_gen {
+                    return;
+                }
+                this.workspace.audio_upload_in_flight = false;
+                match res {
+                    Ok((filename, remote_memo)) => {
+                        this.workspace.upsert_remote_memo_and_select(
+                            remote_memo.into_memo_record(),
+                            format!("Transcribed {filename}. Review or rewrite when ready."),
+                        );
+                        this.sync_active_memo_to_inputs(cx);
+                    }
+                    Err(err) => {
+                        let msg = match err {
+                            ImportErr::Audio(e) => e.user_message(),
+                            ImportErr::Http(e) => e.user_message(),
+                        };
+                        this.workspace.status_notice =
+                            Some((StatusTone::Warning, msg.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // OS Keychain credential panel helpers
+
+    fn clear_keychain_secret_input(&mut self, cx: &mut Context<Self>) {
+        self.keychain_secret_input
+            .update(cx, |ti, cx| ti.set_text(String::new(), cx));
+    }
+
+    fn open_keychain_panel(&mut self, prefill_ref: String, cx: &mut Context<Self>) {
+        let initial = if prefill_ref.trim().is_empty() {
+            "keychain:scribe-token".to_string()
+        } else {
+            prefill_ref.trim().to_string()
+        };
+        self.keychain_ref_input
+            .update(cx, |ti, cx| ti.set_text(initial, cx));
+        self.clear_keychain_secret_input(cx);
+        self.keychain_feedback = None;
+        self.keychain_panel_open = true;
+        cx.notify();
+    }
+
+    fn close_keychain_panel(&mut self, cx: &mut Context<Self>) {
+        self.clear_keychain_secret_input(cx);
+        self.keychain_feedback = None;
+        self.keychain_panel_open = false;
+        cx.notify();
+    }
+
+    fn save_keychain_secret(&mut self, cx: &mut Context<Self>) {
+        let raw_ref = self.keychain_ref_input.read(cx).text().trim().to_string();
+
+        let valid_ref = match validate_credential_ref(&raw_ref) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                self.clear_keychain_secret_input(cx);
+                self.keychain_feedback = Some((
+                    StatusTone::Warning,
+                    "Enter a credential reference label (e.g. keychain:scribe-token).".to_string(),
+                ));
+                cx.notify();
+                return;
+            }
+            Err(msg) => {
+                self.clear_keychain_secret_input(cx);
+                self.keychain_feedback = Some((StatusTone::Warning, msg.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+
+        let secret = self.keychain_secret_input.read(cx).text().to_string();
+        // Clear & zero secret buffer immediately so it never lingers in UI memory.
+        self.clear_keychain_secret_input(cx);
+
+        let ref_for_task = valid_ref.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = keychain::store_secret(&ref_for_task, &secret);
+                    let mut bytes = secret.into_bytes();
+                    bytes.fill(0);
+                    out
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.keychain_panel_open {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        if this.settings_section == SettingsSection::General
+                            && this.server_auth_ref_input.read(cx).text().trim().is_empty()
+                        {
+                            this.server_auth_ref_input
+                                .update(cx, |ti, cx| ti.set_text(valid_ref.clone(), cx));
+                            let _ = this.workspace.set_server_auth_ref(&valid_ref);
+                        }
+                        this.keychain_feedback = Some((
+                            StatusTone::Success,
+                            format!("Saved secret to OS Keychain under {valid_ref}."),
+                        ));
+                    }
+                    Err(err) => {
+                        this.keychain_feedback =
+                            Some((StatusTone::Warning, err.user_message().to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_keychain_secret(&mut self, cx: &mut Context<Self>) {
+        let raw_ref = self.keychain_ref_input.read(cx).text().trim().to_string();
+        self.clear_keychain_secret_input(cx);
+
+        let valid_ref = match validate_credential_ref(&raw_ref) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                self.keychain_feedback = Some((
+                    StatusTone::Warning,
+                    "Enter the credential reference label to clear.".to_string(),
+                ));
+                cx.notify();
+                return;
+            }
+            Err(msg) => {
+                self.keychain_feedback = Some((StatusTone::Warning, msg.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+
+        let ref_for_task = valid_ref.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { keychain::delete_secret(&ref_for_task) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.keychain_panel_open {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        this.keychain_feedback = Some((
+                            StatusTone::Info,
+                            format!("Cleared OS Keychain entry for {valid_ref}."),
+                        ));
+                    }
+                    Err(err) => {
+                        this.keychain_feedback =
+                            Some((StatusTone::Warning, err.user_message().to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // -----------------------------------------------------------------------
@@ -596,8 +1202,8 @@ impl AnvilScribeApp {
         self.reconciling_memo_id = None;
 
         let raw_url = self.server_url_input.read(cx).text().trim().to_string();
-        let client = match ScribeClient::new(&raw_url, None) {
-            Ok(c) => c,
+        let validated_url = match validate_server_url(&raw_url) {
+            Ok(u) => u,
             Err(err) => {
                 self.remote_client = None;
                 self.workspace
@@ -606,21 +1212,54 @@ impl AnvilScribeApp {
                 return;
             }
         };
-        let normalized_url = client.base_url_str().to_string();
+
+        let raw_auth_ref = self.server_auth_ref_input.read(cx).text().trim().to_string();
+        let auth_ref = match self.workspace.set_server_auth_ref(&raw_auth_ref) {
+            Ok(valid) => valid,
+            Err(msg) => {
+                self.remote_client = None;
+                self.workspace.set_connection_error(msg.to_string());
+                cx.notify();
+                return;
+            }
+        };
+
+        let normalized_url = validated_url.as_str().to_string();
         self.workspace.set_connection_connecting(normalized_url.clone());
         self.draft_conn_mode = ConnectionMode::Scribe;
         cx.notify();
 
-        let client_for_task = client.clone();
+        enum ConnectErr {
+            Message(&'static str),
+            Http(ScribeError),
+        }
+
+        let url_for_task = normalized_url.clone();
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    client_for_task.healthz()?;
-                    let targets = client_for_task.list_targets()?;
-                    let profiles = client_for_task.list_profiles()?;
-                    let memo_page = client_for_task.list_memos(50, None)?;
-                    Ok::<_, ScribeError>((targets, profiles, memo_page))
+                    let bearer = if auth_ref.is_empty() {
+                        None
+                    } else {
+                        match keychain::load_secret(&auth_ref) {
+                            Ok(Some(token)) => Some(token),
+                            Ok(None) => {
+                                return Err(ConnectErr::Message(
+                                    "No secret stored in Keychain for that reference. Save it via Keychain or clear Auth key reference.",
+                                ));
+                            }
+                            Err(err) => return Err(ConnectErr::Message(err.user_message())),
+                        }
+                    };
+                    let client = ScribeClient::new(&url_for_task, None)
+                        .map_err(ConnectErr::Http)?
+                        .with_bearer_token(bearer);
+                    client.healthz().map_err(ConnectErr::Http)?;
+                    let targets = client.list_targets().map_err(ConnectErr::Http)?;
+                    let profiles = client.list_profiles().map_err(ConnectErr::Http)?;
+                    let memo_page = client.list_memos(50, None).map_err(ConnectErr::Http)?;
+                    Ok::<_, ConnectErr>((client, targets, profiles, memo_page))
                 })
                 .await;
 
@@ -637,7 +1276,7 @@ impl AnvilScribeApp {
                     return;
                 }
                 match result {
-                    Ok((remote_targets, remote_profiles, memo_page)) => {
+                    Ok((client, remote_targets, remote_profiles, memo_page)) => {
                         let targets = remote_targets
                             .into_iter()
                             .map(|t| t.into_model_target())
@@ -663,9 +1302,12 @@ impl AnvilScribeApp {
                         this.sync_active_memo_to_inputs(cx);
                     }
                     Err(err) => {
+                        let msg = match err {
+                            ConnectErr::Message(m) => m,
+                            ConnectErr::Http(e) => e.user_message(),
+                        };
                         this.remote_client = None;
-                        this.workspace
-                            .set_connection_error(err.user_message().to_string());
+                        this.workspace.set_connection_error(msg.to_string());
                     }
                 }
                 cx.notify();
@@ -676,6 +1318,16 @@ impl AnvilScribeApp {
 
     fn disconnect_remote(&mut self, cx: &mut Context<Self>) {
         self.remote_session_gen = self.remote_session_gen.wrapping_add(1);
+        self.recording_session_gen = self.recording_session_gen.wrapping_add(1);
+        self.live_preview_in_flight = false;
+        if let Some(capture) = self.live_mic.take() {
+            capture.cancel();
+            let _ = self.workspace.cancel_recording(unix_now_ms());
+            self.transcript_input
+                .update(cx, |ti, cx| ti.set_border_override(None, cx));
+            self.sync_active_memo_to_inputs(cx);
+        }
+        self.clear_keychain_secret_input(cx);
         self.remote_client = None;
         self.pending_send_confirm = None;
         self.reconciling_memo_id = None;
@@ -697,7 +1349,7 @@ impl AnvilScribeApp {
         self.open_menu = OpenMenu::None;
         if self.active_remote_client().is_some() {
             if self.workspace.needs_first_send_confirmation() {
-                self.pending_send_confirm = Some(PendingSendRequest {
+                self.pending_send_confirm = Some(PendingSendRequest::Rewrite {
                     memo_id,
                     profile_id,
                     target_id,
@@ -749,14 +1401,30 @@ impl AnvilScribeApp {
             return;
         };
         self.workspace.confirm_remote_send();
-        self.dispatch_remote_rewrite(
-            req.memo_id,
-            req.profile_id,
-            req.target_id,
-            req.steering,
-            req.from_history,
-            cx,
-        );
+        match req {
+            PendingSendRequest::Rewrite {
+                memo_id,
+                profile_id,
+                target_id,
+                steering,
+                from_history,
+            } => {
+                self.dispatch_remote_rewrite(
+                    memo_id,
+                    profile_id,
+                    target_id,
+                    steering,
+                    from_history,
+                    cx,
+                );
+            }
+            PendingSendRequest::StartLiveMic => {
+                self.begin_remote_live_mic(cx);
+            }
+            PendingSendRequest::ImportAudioFile { path, .. } => {
+                self.dispatch_audio_file_import(path, cx);
+            }
+        }
     }
 
     fn dispatch_remote_rewrite(
@@ -1939,6 +2607,9 @@ impl AnvilScribeApp {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = OpenMenu::None;
+                    if this.active_tab == WorkspaceTab::Settings && tab != WorkspaceTab::Settings {
+                        this.close_keychain_panel(cx);
+                    }
                     this.active_tab = tab;
                     cx.notify();
                 }));
@@ -2069,11 +2740,12 @@ impl AnvilScribeApp {
                 false,
                 |this, _, _, cx| {
                     this.open_menu = OpenMenu::None;
-                    this.active_tab = if this.active_tab == WorkspaceTab::Settings {
-                        WorkspaceTab::Compose
+                    if this.active_tab == WorkspaceTab::Settings {
+                        this.close_keychain_panel(cx);
+                        this.active_tab = WorkspaceTab::Compose;
                     } else {
-                        WorkspaceTab::Settings
-                    };
+                        this.active_tab = WorkspaceTab::Settings;
+                    }
                     cx.notify();
                 },
                 cx,
@@ -2240,16 +2912,16 @@ impl AnvilScribeApp {
                                 .child(self.icon_button(
                                     "btn-load-sample",
                                     Icon::Upload,
-                                    "Import sample WAV",
+                                    if self.workspace.is_remote_connected() {
+                                        "Import audio file (.wav, .ogg)"
+                                    } else {
+                                        "Import sample WAV"
+                                    },
                                     None,
                                     ButtonKind::Default,
                                     false,
                                     locked,
-                                    |this, _, _, cx| {
-                                        this.open_menu = OpenMenu::None;
-                                        this.workspace.load_sample_audio(unix_now_ms());
-                                        cx.notify();
-                                    },
+                                    |this, _, _, cx| this.trigger_audio_import(cx),
                                     cx,
                                 ))
                                 .when(has_sample, |r| {
@@ -2569,9 +3241,13 @@ impl AnvilScribeApp {
             .when_some(
                 self.pending_send_confirm
                     .as_ref()
-                    .filter(|req| !req.from_history && req.memo_id == self.workspace.active_memo_id)
-                    .and_then(|_| self.workspace.connected_server_url().map(str::to_string)),
-                |pane, server_url| {
+                    .filter(|req| req.is_compose_for(&self.workspace.active_memo_id))
+                    .and_then(|req| {
+                        self.workspace
+                            .connected_server_url()
+                            .map(|url| req.compose_prompt(url))
+                    }),
+                |pane, (title, body)| {
                     pane.child(
                         div()
                             .flex()
@@ -2587,13 +3263,13 @@ impl AnvilScribeApp {
                                     .text_size(rems(0.86))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text)
-                                    .child(format!("Send transcript to {server_url}?")),
+                                    .child(title),
                             )
                             .child(
                                 div()
                                     .text_size(rems(0.78))
                                     .text_color(t.muted)
-                                    .child("Your transcript and steering will be sent to this Anvil Scribe server. This session will not ask again for this server."),
+                                    .child(body),
                             )
                             .child(
                                 div()
@@ -3650,7 +4326,7 @@ impl AnvilScribeApp {
             .when_some(
                 self.pending_send_confirm
                     .as_ref()
-                    .filter(|req| req.from_history)
+                    .filter(|req| req.is_history())
                     .and_then(|_| self.workspace.connected_server_url().map(str::to_string)),
                 |d, server_url| {
                     d.child(
@@ -5317,6 +5993,9 @@ impl AnvilScribeApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = OpenMenu::None;
                     this.workspace.clear_error();
+                    if this.settings_section != section {
+                        this.close_keychain_panel(cx);
+                    }
                     this.settings_section = section;
                     cx.notify();
                 }))
@@ -5407,6 +6086,7 @@ impl AnvilScribeApp {
                                 true,
                                 false,
                                 |this, _, _, cx| {
+                                    this.close_keychain_panel(cx);
                                     this.active_tab = WorkspaceTab::Compose;
                                     cx.notify();
                                 },
@@ -5564,6 +6244,33 @@ impl AnvilScribeApp {
                         )),
                 )
                 .child(self.form_field("Server URL", self.server_url_input.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap(px(8.0))
+                        .child(
+                            div().flex_1().child(self.form_field(
+                                "Auth key reference (optional)",
+                                self.server_auth_ref_input.clone(),
+                            )),
+                        )
+                        .child(self.button(
+                            "btn-general-keychain",
+                            "Keychain\u{2026}",
+                            None,
+                            None,
+                            ButtonKind::Default,
+                            true,
+                            false,
+                            |this, _, _, cx| {
+                                let cur = this.server_auth_ref_input.read(cx).text().to_string();
+                                this.open_keychain_panel(cur, cx);
+                            },
+                            cx,
+                        )),
+                )
                 .when_some(conn.connected_url().map(str::to_string), |card, url| {
                     card.child(
                         div()
@@ -5628,6 +6335,9 @@ impl AnvilScribeApp {
                         }),
                 ),
             )
+            .when(self.keychain_panel_open, |col| {
+                col.child(self.render_keychain_panel("general", cx))
+            })
             .child(
                 self.settings_card("Keyboard shortcuts", None)
                     .child(shortcut_row(
@@ -5643,6 +6353,96 @@ impl AnvilScribeApp {
             )
     }
 
+    fn render_keychain_panel(&self, scope: &'static str, cx: &mut Context<Self>) -> Div {
+        let t = self.theme();
+        let supported = keychain::is_supported();
+        let pill_label = if supported {
+            "macOS Keychain"
+        } else {
+            "macOS only"
+        };
+
+        self.settings_card(
+            "OS Keychain credential",
+            Some(self.pill(
+                pill_label,
+                if supported {
+                    PillTone::Brand
+                } else {
+                    PillTone::Neutral
+                },
+            )),
+        )
+        .child(
+            div()
+                .text_size(rems(0.80))
+                .text_color(t.muted)
+                .child("Secrets are stored directly in your OS Keychain under com.fakoli.anvil-scribe and cleared from this field immediately after saving. Only the non-secret reference label is kept in app settings."),
+        )
+        .child(
+            div()
+                .grid()
+                .grid_cols(2)
+                .gap(px(10.0))
+                .child(self.form_field(
+                    "Reference label (non-secret)",
+                    self.keychain_ref_input.clone(),
+                ))
+                .child(self.form_field(
+                    "Secret value (masked)",
+                    self.keychain_secret_input.clone(),
+                )),
+        )
+        .when_some(self.keychain_feedback.clone(), |card, (tone, msg)| {
+            card.child(
+                div()
+                    .text_size(rems(0.80))
+                    .text_color(self.status_color(tone))
+                    .child(msg),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(self.button(
+                    format!("btn-kc-save-{scope}"),
+                    "Save to Keychain",
+                    None,
+                    None,
+                    ButtonKind::Primary,
+                    true,
+                    !supported,
+                    |this, _, _, cx| this.save_keychain_secret(cx),
+                    cx,
+                ))
+                .child(self.button(
+                    format!("btn-kc-clear-{scope}"),
+                    "Clear from Keychain",
+                    None,
+                    None,
+                    ButtonKind::Danger,
+                    true,
+                    !supported,
+                    |this, _, _, cx| this.clear_keychain_secret(cx),
+                    cx,
+                ))
+                .child(self.button(
+                    format!("btn-kc-close-{scope}"),
+                    "Close",
+                    None,
+                    None,
+                    ButtonKind::Default,
+                    true,
+                    false,
+                    |this, _, _, cx| this.close_keychain_panel(cx),
+                    cx,
+                )),
+        )
+    }
+
     fn render_settings_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let settings = &self.workspace.settings;
@@ -5655,6 +6455,9 @@ impl AnvilScribeApp {
                 let is_default = settings.default_target_id == target.id;
                 let use_id = target.id.clone();
                 let del_id = target.id.clone();
+                let kc_id = target.id.clone();
+                let cred_ref_for_kc = target.credential_ref.clone();
+                let has_cred_ref = !target.builtin && !target.credential_ref.is_empty();
                 let desc = if target.endpoint_url.is_empty() {
                     target.detail
                 } else {
@@ -5713,6 +6516,7 @@ impl AnvilScribeApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap(px(6.0))
                             .child(self.button(
                                 format!("btn-use-target-{use_id}"),
@@ -5736,6 +6540,21 @@ impl AnvilScribeApp {
                                 },
                                 cx,
                             ))
+                            .when(has_cred_ref, |row| {
+                                row.child(self.button(
+                                    format!("btn-kc-target-{kc_id}"),
+                                    "Keychain\u{2026}",
+                                    None,
+                                    None,
+                                    ButtonKind::Default,
+                                    true,
+                                    false,
+                                    move |this, _, _, cx| {
+                                        this.open_keychain_panel(cred_ref_for_kc.clone(), cx);
+                                    },
+                                    cx,
+                                ))
+                            })
                             .when(!target.builtin, |row| {
                                 row.child(self.icon_button(
                                     format!("btn-del-target-{del_id}"),
@@ -5853,6 +6672,26 @@ impl AnvilScribeApp {
                                     cx,
                                 ))
                                 .child(self.button(
+                                    "btn-model-form-keychain",
+                                    "Keychain\u{2026}",
+                                    None,
+                                    None,
+                                    ButtonKind::Default,
+                                    true,
+                                    false,
+                                    |this, _, _, cx| {
+                                        let cur =
+                                            this.model_cred_ref_input.read(cx).text().to_string();
+                                        let fallback = if cur.trim().is_empty() {
+                                            "keychain:my-provider".to_string()
+                                        } else {
+                                            cur
+                                        };
+                                        this.open_keychain_panel(fallback, cx);
+                                    },
+                                    cx,
+                                ))
+                                .child(self.button(
                                     "btn-cancel-model",
                                     "Cancel",
                                     None,
@@ -5869,6 +6708,9 @@ impl AnvilScribeApp {
                                 )),
                         ),
                 )
+            })
+            .when(self.keychain_panel_open, |col| {
+                col.child(self.render_keychain_panel("models", cx))
             })
             .child(
                 self.settings_card("Available targets", None)
