@@ -5,6 +5,7 @@
 //! Linux/Windows.
 
 mod core;
+mod icons;
 mod share;
 mod text_input;
 mod theme;

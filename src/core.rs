@@ -23,6 +23,17 @@ pub const FIXTURE_TRANSCRIBE_IDENTITY: &str = "fixture-asr-v1";
 /// What the offline synthetic fixture transcriber returns for valid sample audio.
 pub const FIXTURE_TRANSCRIPT: &str = "Meet at noon.";
 
+/// Deterministic synthetic phrase chunks streamed during offline live recording preview.
+pub const SYNTHETIC_LIVE_CHUNKS: &[&str] = &[
+    "Quick update after the design sync:",
+    "we finalized the notebook layout,",
+    "agreed to keep offline fixtures as the default,",
+    "and scheduled the next review for Thursday at 10 AM.",
+    "Action items:",
+    "share the updated timeline with the team",
+    "and publish release notes before Friday.",
+];
+
 /// Maximum custom profiles held in a workspace, matching the Scribe server cap.
 pub const MAX_CUSTOM_PROFILES: usize = 64;
 
@@ -639,6 +650,7 @@ impl MemoRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RewriteBlocker {
     Pending,
+    Recording,
     EmptyTranscript,
     TranscriptTooLarge,
     SteeringTooLarge,
@@ -649,6 +661,7 @@ impl RewriteBlocker {
     pub fn message(self) -> &'static str {
         match self {
             Self::Pending => "Rewriting. You can keep editing.",
+            Self::Recording => "Recording in progress. Stop or cancel to rewrite.",
             Self::EmptyTranscript => "Type a transcript to rewrite.",
             Self::TranscriptTooLarge => {
                 "The transcript is over this route\u{2019}s size limit. Shorten it to rewrite."
@@ -666,6 +679,27 @@ impl RewriteBlocker {
             Self::TranscriptTooLarge | Self::SteeringTooLarge | Self::MemoNotFound
         )
     }
+}
+
+/// Live voice recording and streaming transcript preview state.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum RecordingState {
+    #[default]
+    Idle,
+    Recording {
+        elapsed_ms: u64,
+        tick_index: usize,
+        prior_transcript: String,
+        live_preview: String,
+    },
+}
+
+/// Formats elapsed milliseconds as `m:ss` (e.g. `0:04`).
+pub fn format_elapsed_mm_ss(elapsed_ms: u64) -> String {
+    let total_secs = elapsed_ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins}:{secs:02}")
 }
 
 /// Snapshot of an in-flight synthetic rewrite request.
@@ -721,6 +755,7 @@ pub struct WorkspaceState {
     pub search_query: String,
     pub last_error: Option<String>,
     pub pending_rewrite: Option<PendingRewrite>,
+    pub recording: RecordingState,
     pub sample_audio: Option<SampleAudio>,
     pub candidate_transcript: Option<CandidateTranscript>,
     pub status_notice: Option<(StatusTone, String)>,
@@ -743,6 +778,7 @@ impl WorkspaceState {
             search_query: String::new(),
             last_error: None,
             pending_rewrite: None,
+            recording: RecordingState::Idle,
             sample_audio: None,
             candidate_transcript: None,
             status_notice: None,
@@ -827,8 +863,43 @@ impl WorkspaceState {
         }
     }
 
+    pub fn is_recording(&self) -> bool {
+        matches!(self.recording, RecordingState::Recording { .. })
+    }
+
+    pub fn recording_elapsed_label(&self) -> Option<String> {
+        match &self.recording {
+            RecordingState::Idle => None,
+            RecordingState::Recording { elapsed_ms, .. } => Some(format_elapsed_mm_ss(*elapsed_ms)),
+        }
+    }
+
+    /// Deterministic 4-bar animated waveform heights (`0.25..=1.0`) for the active REC indicator.
+    pub fn recording_waveform_levels(&self) -> [f32; 4] {
+        let tick = match &self.recording {
+            RecordingState::Idle => return [0.25, 0.25, 0.25, 0.25],
+            RecordingState::Recording { tick_index, .. } => *tick_index,
+        };
+        const FRAMES: [[f32; 4]; 6] = [
+            [0.35, 0.85, 0.55, 0.30],
+            [0.65, 0.45, 0.95, 0.50],
+            [0.90, 0.70, 0.40, 0.80],
+            [0.45, 1.00, 0.65, 0.40],
+            [0.75, 0.50, 0.85, 0.95],
+            [0.30, 0.60, 0.45, 0.70],
+        ];
+        FRAMES[tick % FRAMES.len()]
+    }
+
+    pub fn recording_pulse_bright(&self) -> bool {
+        match &self.recording {
+            RecordingState::Idle => false,
+            RecordingState::Recording { tick_index, .. } => tick_index % 2 == 0,
+        }
+    }
+
     pub fn workspace_locked(&self) -> bool {
-        self.pending_rewrite.is_some()
+        self.pending_rewrite.is_some() || self.is_recording()
     }
 
     pub fn active_transcript_bytes(&self) -> usize {
@@ -855,6 +926,9 @@ impl WorkspaceState {
         if self.pending_rewrite.is_some() {
             return Some(RewriteBlocker::Pending);
         }
+        if self.is_recording() {
+            return Some(RewriteBlocker::Recording);
+        }
         if memo.transcript.trim().is_empty() {
             return Some(RewriteBlocker::EmptyTranscript);
         }
@@ -871,6 +945,14 @@ impl WorkspaceState {
 
     /// Computes the live status icon, tone, and message shown at the bottom of the Source pane.
     pub fn source_status(&self) -> (&'static str, StatusTone, String) {
+        if self.is_recording() {
+            return (
+                "\u{25cf}",
+                StatusTone::Warning,
+                "Listening \u{2014} live transcript (synthetic preview). Stop to keep or Cancel to discard."
+                    .to_string(),
+            );
+        }
         if self.pending_rewrite.is_some() {
             return (
                 "\u{2026}",
@@ -1144,6 +1226,120 @@ impl WorkspaceState {
                     })
             })
             .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Live recording & streaming transcript preview
+
+    /// Enters live recording state, snapshotting the prior transcript so Cancel can restore it.
+    pub fn start_recording(&mut self) -> bool {
+        if self.pending_rewrite.is_some() || self.is_recording() {
+            return false;
+        }
+        let prior_transcript = self.active_memo().transcript.clone();
+        self.candidate_transcript = None;
+        self.status_notice = None;
+        self.recording = RecordingState::Recording {
+            elapsed_ms: 0,
+            tick_index: 0,
+            prior_transcript,
+            live_preview: String::new(),
+        };
+        true
+    }
+
+    /// Appends a streamed transcript chunk into the active recording preview and updates the
+    /// active memo's transcript live. Designed for both offline synthetic ticks and Phase 2
+    /// `/v1/memos/preview` streaming chunks.
+    pub fn push_live_transcript_chunk(&mut self, chunk: &str, delta_ms: u64, now: u64) -> bool {
+        let updated_text = match &mut self.recording {
+            RecordingState::Idle => return false,
+            RecordingState::Recording {
+                elapsed_ms,
+                tick_index,
+                live_preview,
+                ..
+            } => {
+                *elapsed_ms = elapsed_ms.saturating_add(delta_ms);
+                *tick_index = tick_index.saturating_add(1);
+                let trimmed = chunk.trim();
+                if !trimmed.is_empty() {
+                    if !live_preview.is_empty() {
+                        live_preview.push(' ');
+                    }
+                    live_preview.push_str(trimmed);
+                }
+                live_preview.clone()
+            }
+        };
+
+        if !updated_text.is_empty() {
+            self.update_transcript(updated_text, now);
+        }
+        true
+    }
+
+    /// Advances the offline synthetic live-recording timer and streams the next phrase chunk.
+    pub fn tick_synthetic_recording(&mut self, delta_ms: u64, now: u64) -> bool {
+        let next_tick = match &self.recording {
+            RecordingState::Idle => return false,
+            RecordingState::Recording { tick_index, .. } => *tick_index,
+        };
+        // Stream a new phrase chunk on even ticks (every ~700ms) while animating waveform every tick.
+        let chunk = if next_tick % 2 == 0 {
+            let chunk_idx = next_tick / 2;
+            SYNTHETIC_LIVE_CHUNKS.get(chunk_idx).copied().unwrap_or("")
+        } else {
+            ""
+        };
+        self.push_live_transcript_chunk(chunk, delta_ms, now)
+    }
+
+    /// Stops live recording, finalizes the streamed transcript into the memo (`DesktopMic`),
+    /// and leaves it ready to edit or rewrite immediately.
+    pub fn stop_recording(&mut self, now: u64) -> bool {
+        let state = std::mem::take(&mut self.recording);
+        let RecordingState::Recording {
+            prior_transcript,
+            live_preview,
+            ..
+        } = state
+        else {
+            return false;
+        };
+
+        if !live_preview.trim().is_empty() {
+            self.update_transcript(live_preview, now);
+            self.set_memo_origin(MemoOrigin::DesktopMic, now);
+            self.status_notice = Some((
+                StatusTone::Success,
+                "Recording saved to transcript. Review or rewrite when ready.".to_string(),
+            ));
+        } else {
+            self.update_transcript(prior_transcript, now);
+            self.status_notice = Some((
+                StatusTone::Info,
+                "Recording stopped before speech arrived. Earlier transcript kept.".to_string(),
+            ));
+        }
+        true
+    }
+
+    /// Cancels active live recording and restores `prior_transcript` untouched.
+    pub fn cancel_recording(&mut self, now: u64) -> bool {
+        let state = std::mem::take(&mut self.recording);
+        let RecordingState::Recording {
+            prior_transcript, ..
+        } = state
+        else {
+            return false;
+        };
+        self.update_transcript(prior_transcript, now);
+        self.status_notice = Some((
+            StatusTone::Info,
+            "Recording cancelled. Earlier transcript kept.".to_string(),
+        ));
+        true
     }
 
     // -----------------------------------------------------------------------
@@ -2182,5 +2378,64 @@ mod tests {
         assert!(is_valid_slug("a_b-1"));
         assert!(!is_valid_slug("-bad"));
         assert!(!is_valid_slug(""));
+    }
+
+    #[test]
+    fn live_recording_streams_chunks_finalizes_on_stop_and_restores_on_cancel() {
+        let mut ws = WorkspaceState::new(100);
+        ws.update_transcript("Existing draft note".into(), 101);
+
+        // Start recording -> locks workspace & blocks rewrite
+        assert!(ws.start_recording());
+        assert!(ws.is_recording());
+        assert!(ws.workspace_locked());
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::Recording));
+        assert_eq!(ws.recording_elapsed_label().as_deref(), Some("0:00"));
+
+        // Stream chunks live directly into transcript
+        assert!(ws.tick_synthetic_recording(350, 102));
+        assert_eq!(ws.active_memo().transcript, SYNTHETIC_LIVE_CHUNKS[0]);
+        assert!(ws.tick_synthetic_recording(350, 103));
+        assert!(ws.tick_synthetic_recording(350, 104));
+        assert_eq!(
+            ws.active_memo().transcript,
+            format!("{} {}", SYNTHETIC_LIVE_CHUNKS[0], SYNTHETIC_LIVE_CHUNKS[1])
+        );
+        assert_eq!(ws.recording_elapsed_label().as_deref(), Some("0:01"));
+        let bars = ws.recording_waveform_levels();
+        assert!(bars.iter().all(|&v| (0.25..=1.0).contains(&v)));
+
+        // Cancel restores prior_transcript untouched and leaves origin unchanged
+        assert!(ws.cancel_recording(105));
+        assert!(!ws.is_recording());
+        assert_eq!(ws.active_memo().transcript, "Existing draft note");
+        assert_eq!(ws.active_memo().origin, MemoOrigin::DesktopTyped);
+
+        // Start again, push custom live chunk (Phase 2 preview hook), and Stop -> finalizes as DesktopMic
+        assert!(ws.start_recording());
+        assert!(ws.push_live_transcript_chunk("Hello team,", 500, 106));
+        assert!(ws.push_live_transcript_chunk("shipping Friday.", 500, 107));
+        assert!(ws.stop_recording(108));
+        assert!(!ws.is_recording());
+        assert_eq!(ws.active_memo().transcript, "Hello team, shipping Friday.");
+        assert_eq!(ws.active_memo().origin, MemoOrigin::DesktopMic);
+        assert_eq!(ws.rewrite_blocker(), None);
+    }
+
+    #[test]
+    fn live_recording_preserves_glasses_excluded_provenance_on_stop() {
+        let mut ws = WorkspaceState::new(100);
+        ws.import_external_memo("glasses-rec", MemoOrigin::Glasses, "Original glasses", 101);
+        ws.select_memo("glasses-rec");
+
+        assert!(ws.start_recording());
+        assert!(ws.push_live_transcript_chunk("Follow-up thought.", 400, 102));
+        assert!(ws.stop_recording(103));
+
+        assert_eq!(ws.active_memo().origin, MemoOrigin::Glasses);
+        assert_eq!(
+            ws.active_memo().training_policy,
+            TrainingPolicy::ExcludedDeviceTerms
+        );
     }
 }

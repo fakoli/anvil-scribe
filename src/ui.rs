@@ -1,26 +1,25 @@
-//! Anvil Scribe native GPUI desktop studio views (v2).
+//! Anvil Scribe native GPUI desktop studio views.
 //!
 //! Landscape-first studio featuring:
-//! - Translucent Liquid Glass top bar (`Compose | History (N) | Profiles (N)` + `Settings`).
-//! - Compose 2-side split: frosted **Source** panel (with `New`, `Delete`, transcript `Copy`/`Share`,
-//!   Profile + Model dropdowns honoring per-profile defaults) beside a tactile **Notebook**
-//!   with ruled paper, amber left spine margin rule, physical page-index tabs (`Profile · model`),
-//!   and `Copy` / native macOS `Share` / `Re-run` / `Delete` actions.
+//! - Translucent Liquid Glass top bar (`Compose | History (N) | Profiles (N)` + icon-only Gear).
+//! - Live recording indicator (`REC · m:ss` + animated 4-bar waveform) with streaming transcript
+//!   preview directly into the Transcript editor.
+//! - Compose 2-side split: frosted **Source** panel (icon controls + tooltips, no whole-memo
+//!   Delete) beside a tactile ruled **Notebook** with physical page-index tabs (`Profile · model`)
+//!   and `Copy` / native macOS `Share` / `Re-run` / `Delete` icon controls.
 //! - Compact collapsible **History** table with inline full transcript, per-output tabs/actions,
-//!   and inline Profile + Model re-encode (`Generate`).
-//! - **Profiles** gallery with inline per-profile default model selection on every built-in and
-//!   custom profile (built-in prompts remain strictly read-only).
-//! - Standard macOS / Antigravity two-pane **Settings** (`General`, `Models`, `Display`, `About`)
-//!   with non-secret `credential_ref` validation.
+//!   and inline Profile + Model re-encoding (`Generate`).
+//! - Master–Detail **Profiles** view (slim left list + focused right detail/editor pane).
+//! - Two-pane macOS / Antigravity **Settings** (`General`, `Models`, `Display`, `About`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corner, Div, Entity, FocusHandle,
-    Focusable, FontWeight, Hsla, IntoElement, KeyBinding, MouseButton, PathBuilder, SharedString,
-    Subscription, Timer, Window, actions, anchored, canvas, deferred, div, fill, point, prelude::*,
-    px, rems, size,
+    Focusable, FontWeight, Hsla, IntoElement, KeyBinding, MouseButton, SharedString, Subscription,
+    Timer, Window, actions, anchored, canvas, deferred, div, fill, point, prelude::*, px, rems,
+    size,
 };
 
 use crate::core::{
@@ -28,6 +27,7 @@ use crate::core::{
     ProfileInput, RouteMode, StatusTone, TEXT_SCALES, TargetInput, WorkspaceState, format_bytes,
     format_relative_time,
 };
+use crate::icons::{Icon, icon};
 use crate::share::{ShareOutcome, share_text};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{Theme, ThemeMode};
@@ -48,6 +48,29 @@ pub fn bind_studio_keys(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
+}
+
+/// Lightweight themed hover tooltip view for GPUI `.tooltip(...)`.
+struct SimpleTooltip {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl Render for SimpleTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(self.theme.border_strong)
+            .bg(self.theme.popover_bg)
+            .shadow(self.theme.popover_shadow())
+            .text_color(self.theme.text)
+            .text_size(rems(0.74))
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +96,7 @@ enum OpenMenu {
     ComposeModel,
     HistoryProfile(String),
     HistoryModel(String),
-    ProfileCardTarget(String),
+    ProfileDetailTarget,
     ProfileFormTarget,
 }
 
@@ -124,6 +147,11 @@ pub struct AnvilScribeApp {
     ruled_paper: bool,
     open_menu: OpenMenu,
 
+    // Recording loop generation guard & brief copy-check flash token
+    recording_session_gen: u64,
+    copied_flash_key: Option<String>,
+    copied_flash_gen: u64,
+
     // Inline feedback messages
     page_feedback: Option<(String, StatusTone, String)>,
     history_feedback: Option<(String, StatusTone, String)>,
@@ -138,8 +166,8 @@ pub struct AnvilScribeApp {
     history_reencode_profile: HashMap<String, String>,
     history_reencode_target: HashMap<String, String>,
 
-    // Profiles view state & form inputs
-    expanded_profile_id: Option<String>,
+    // Profiles Master-Detail state & form inputs
+    selected_profile_detail_id: String,
     creating_profile: bool,
     editing_profile_id: Option<String>,
     profile_form_default_target: Option<String>,
@@ -175,7 +203,7 @@ impl AnvilScribeApp {
         let transcript_input = cx.new(|cx| {
             TextInput::new(
                 "transcript-input",
-                "Load sample WAV or start typing\u{2026}",
+                "Press Record, load sample WAV, or start typing\u{2026}",
                 true,
                 7,
                 1.02,
@@ -233,7 +261,7 @@ impl AnvilScribeApp {
                 "profile-prompt-input",
                 "Describe the structure, tone and rules\u{2026}",
                 true,
-                4,
+                5,
                 0.875,
                 theme,
                 cx,
@@ -343,6 +371,9 @@ impl AnvilScribeApp {
             scale_index: DEFAULT_SCALE_INDEX,
             ruled_paper: true,
             open_menu: OpenMenu::None,
+            recording_session_gen: 0,
+            copied_flash_key: None,
+            copied_flash_gen: 0,
             page_feedback: None,
             history_feedback: None,
             transcript_input,
@@ -351,7 +382,7 @@ impl AnvilScribeApp {
             expanded_history_memos: HashSet::new(),
             history_reencode_profile: HashMap::new(),
             history_reencode_target: HashMap::new(),
-            expanded_profile_id: None,
+            selected_profile_detail_id: "note".to_string(),
             creating_profile: false,
             editing_profile_id: None,
             profile_form_default_target: None,
@@ -379,6 +410,11 @@ impl AnvilScribeApp {
 
     fn sync_theme_to_inputs(&self, cx: &mut Context<Self>) {
         let theme = self.theme();
+        let rec_border = if self.workspace.is_recording() {
+            Some(theme.bad)
+        } else {
+            None
+        };
         for input in [
             &self.transcript_input,
             &self.steering_input,
@@ -398,6 +434,8 @@ impl AnvilScribeApp {
                 cx.notify();
             });
         }
+        self.transcript_input
+            .update(cx, |ti, cx| ti.set_border_override(rec_border, cx));
     }
 
     fn sync_active_memo_to_inputs(&self, cx: &mut Context<Self>) {
@@ -424,6 +462,96 @@ impl AnvilScribeApp {
         self.scale_index = clamped;
         window.set_rem_size(px(16.0 * TEXT_SCALES[clamped]));
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Live recording & streaming transcript preview
+
+    fn start_live_recording(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = OpenMenu::None;
+        if !self.workspace.start_recording() {
+            return;
+        }
+        let rec_color = self.theme().bad;
+        self.transcript_input
+            .update(cx, |ti, cx| ti.set_border_override(Some(rec_color), cx));
+        cx.notify();
+
+        let session_gen = self.recording_session_gen.wrapping_add(1);
+        self.recording_session_gen = session_gen;
+
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.recording_session_gen != session_gen
+                            || !this.workspace.is_recording()
+                        {
+                            return false;
+                        }
+                        this.workspace.tick_synthetic_recording(350, unix_now_ms());
+                        this.sync_active_memo_to_inputs(cx);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn stop_live_recording(&mut self, cx: &mut Context<Self>) {
+        self.recording_session_gen = self.recording_session_gen.wrapping_add(1);
+        if self.workspace.stop_recording(unix_now_ms()) {
+            self.transcript_input
+                .update(cx, |ti, cx| ti.set_border_override(None, cx));
+            self.sync_active_memo_to_inputs(cx);
+            cx.notify();
+        }
+    }
+
+    fn cancel_live_recording(&mut self, cx: &mut Context<Self>) {
+        self.recording_session_gen = self.recording_session_gen.wrapping_add(1);
+        if self.workspace.cancel_recording(unix_now_ms()) {
+            self.transcript_input
+                .update(cx, |ti, cx| ti.set_border_override(None, cx));
+            self.sync_active_memo_to_inputs(cx);
+            cx.notify();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rewrite, copy flash & native share
+
+    fn flash_copied(&mut self, key: impl Into<String>, cx: &mut Context<Self>) {
+        let key = key.into();
+        let flash_gen = self.copied_flash_gen.wrapping_add(1);
+        self.copied_flash_gen = flash_gen;
+        self.copied_flash_key = Some(key);
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1600))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.copied_flash_gen == flash_gen {
+                    this.copied_flash_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn is_copied_flash(&self, key: &str) -> bool {
+        self.copied_flash_key.as_deref() == Some(key)
     }
 
     fn trigger_rewrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -478,11 +606,11 @@ impl AnvilScribeApp {
         };
         self.copy_text_to_clipboard(output.text, cx);
         self.page_feedback = Some((
-            output.id,
+            output.id.clone(),
             StatusTone::Success,
             "Copied to clipboard.".to_string(),
         ));
-        cx.notify();
+        self.flash_copied("notebook-page", cx);
     }
 
     fn on_rewrite_action(&mut self, _: &RewriteAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -535,7 +663,7 @@ impl AnvilScribeApp {
     }
 
     // -----------------------------------------------------------------------
-    // Profile form actions
+    // Profile Master-Detail form actions
 
     fn begin_create_profile(&mut self, cx: &mut Context<Self>) {
         self.workspace.clear_error();
@@ -577,18 +705,15 @@ impl AnvilScribeApp {
         let default_target = self.profile_form_default_target.clone();
 
         if self.creating_profile {
-            if self
-                .workspace
-                .create_custom_profile(ProfileInput {
-                    id: None,
-                    label,
-                    description,
-                    prompt,
-                    default_target,
-                })
-                .is_ok()
-            {
+            if let Ok(created) = self.workspace.create_custom_profile(ProfileInput {
+                id: None,
+                label,
+                description,
+                prompt,
+                default_target,
+            }) {
                 self.creating_profile = false;
+                self.selected_profile_detail_id = created.id;
             }
         } else if let Some(edit_id) = self.editing_profile_id.clone() {
             if self
@@ -597,6 +722,7 @@ impl AnvilScribeApp {
                 .is_ok()
             {
                 self.editing_profile_id = None;
+                self.selected_profile_detail_id = edit_id;
             }
         }
         cx.notify();
@@ -643,10 +769,9 @@ impl AnvilScribeApp {
     }
 
     // -----------------------------------------------------------------------
-    // Shared UI primitives
+    // Shared UI primitives (Anvil mark, pills, REC badge, icon & label buttons)
 
     fn render_anvil_mark(&self, t: Theme) -> impl IntoElement {
-        let stroke_color = t.brand_text;
         div()
             .flex()
             .items_center()
@@ -658,46 +783,58 @@ impl AnvilScribeApp {
             .bg(t.brand_tint)
             .border_1()
             .border_color(t.brand_border)
+            .child(icon(Icon::Anvil, 17.0, t.brand_text))
+    }
+
+    /// Vivid red `REC · m:ss` badge with pulsing dot + animated 4-bar waveform.
+    fn render_recording_badge(&self) -> impl IntoElement {
+        let t = self.theme();
+        let elapsed = self
+            .workspace
+            .recording_elapsed_label()
+            .unwrap_or_else(|| "0:00".to_string());
+        let levels = self.workspace.recording_waveform_levels();
+        let bright = self.workspace.recording_pulse_bright();
+
+        let dot_color = if bright { t.bad } else { t.bad.opacity(0.45) };
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(t.bad)
+            .bg(t.bad_tint)
+            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(dot_color))
             .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let s = (bounds.size.width.min(bounds.size.height)) / 24.0;
-                        let ox = bounds.left();
-                        let oy = bounds.top();
-                        let pt = |x: f32, y: f32| point(ox + s * x, oy + s * y);
-
-                        let mut body = PathBuilder::stroke(px(1.75));
-                        body.move_to(pt(4.0, 8.0));
-                        body.line_to(pt(20.0, 8.0));
-                        body.line_to(pt(18.0, 12.0));
-                        body.line_to(pt(15.0, 12.0));
-                        body.line_to(pt(17.0, 18.0));
-                        body.line_to(pt(7.0, 18.0));
-                        body.line_to(pt(9.0, 12.0));
-                        body.line_to(pt(6.0, 12.0));
-                        body.close();
-                        if let Ok(path) = body.build() {
-                            window.paint_path(path, stroke_color);
-                        }
-
-                        let mut horn = PathBuilder::stroke(px(1.75));
-                        horn.move_to(pt(2.0, 8.0));
-                        horn.line_to(pt(6.0, 8.0));
-                        if let Ok(path) = horn.build() {
-                            window.paint_path(path, stroke_color);
-                        }
-
-                        let mut base = PathBuilder::stroke(px(1.75));
-                        base.move_to(pt(5.0, 20.0));
-                        base.line_to(pt(19.0, 20.0));
-                        if let Ok(path) = base.build() {
-                            window.paint_path(path, stroke_color);
-                        }
-                    },
-                )
-                .w(rems(1.2))
-                .h(rems(1.2)),
+                div()
+                    .font_family(mono_font_family())
+                    .text_size(rems(0.72))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(t.bad)
+                    .whitespace_nowrap()
+                    .child(format!("REC \u{00b7} {elapsed}")),
+            )
+            // Animated 4-bar audio level meter
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .h(px(12.0))
+                    .children(levels.into_iter().map(|lv| {
+                        div()
+                            .w(px(2.5))
+                            .h(px((lv * 12.0).max(3.0)))
+                            .rounded(px(1.5))
+                            .bg(t.bad)
+                    })),
             )
     }
 
@@ -725,10 +862,117 @@ impl AnvilScribeApp {
             .child(label.into())
     }
 
+    fn icon_button(
+        &self,
+        id: impl Into<SharedString>,
+        glyph: Icon,
+        tooltip_text: &'static str,
+        kbd: Option<&'static str>,
+        kind: ButtonKind,
+        active_highlight: bool,
+        disabled: bool,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme();
+        let (bg, hover_bg, border, hover_border, fg) = if disabled {
+            (
+                t.disabled_bg,
+                t.disabled_bg,
+                t.border,
+                t.border,
+                t.disabled_text,
+            )
+        } else {
+            match kind {
+                ButtonKind::Primary => (t.brand, t.brand_hover, t.brand, t.brand_hover, t.brand_ink),
+                ButtonKind::Danger => (t.bad_tint, t.bad_tint, t.bad, t.bad, t.bad),
+                ButtonKind::Subtle => (
+                    gpui::transparent_black(),
+                    t.raised,
+                    if active_highlight { t.brand } else { t.border },
+                    t.border_strong,
+                    if active_highlight { t.brand_text } else { t.muted },
+                ),
+                ButtonKind::Default => (
+                    t.glass_strong,
+                    t.raised,
+                    if active_highlight {
+                        t.brand
+                    } else {
+                        t.border_strong
+                    },
+                    t.link,
+                    t.text,
+                ),
+            }
+        };
+
+        let mut btn = div()
+            .id(id.into())
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(if kbd.is_some() { px(9.0) } else { px(7.0) })
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(fg)
+            .child(icon(glyph, 15.0, fg))
+            .tooltip(move |_window, cx| {
+                cx.new(|_| SimpleTooltip {
+                    text: tooltip_text.into(),
+                    theme: t,
+                })
+                .into()
+            });
+
+        if let Some(shortcut) = kbd {
+            btn = btn.child(
+                div()
+                    .font_family(mono_font_family())
+                    .text_size(rems(0.68))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(shortcut),
+            );
+        }
+
+        if active_highlight && !disabled {
+            btn = btn.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(5.0))
+                    .right(px(5.0))
+                    .h(px(2.0))
+                    .rounded(px(2.0))
+                    .bg(t.brand),
+            );
+        }
+
+        if !disabled {
+            btn = btn
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, event, window, cx| {
+                    on_click(this, event, window, cx);
+                }));
+        }
+        btn
+    }
+
     fn button(
         &self,
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
+        leading_icon: Option<Icon>,
         kbd: Option<&'static str>,
         kind: ButtonKind,
         compact: bool,
@@ -784,7 +1028,7 @@ impl AnvilScribeApp {
         };
 
         let (px_pad, py_pad, font_size) = if compact {
-            (px(8.0), px(3.0), rems(0.75))
+            (px(9.0), px(4.0), rems(0.75))
         } else {
             (px(13.0), px(6.0), rems(0.85))
         };
@@ -795,7 +1039,7 @@ impl AnvilScribeApp {
             .flex_row()
             .flex_shrink_0()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .px(px_pad)
             .py(py_pad)
             .rounded(px(8.0))
@@ -805,8 +1049,13 @@ impl AnvilScribeApp {
             .text_color(text)
             .text_size(font_size)
             .font_weight(weight)
-            .whitespace_nowrap()
-            .child(label.into());
+            .whitespace_nowrap();
+
+        if let Some(glyph) = leading_icon {
+            btn = btn.child(icon(glyph, if compact { 13.5 } else { 14.5 }, text));
+        }
+
+        btn = btn.child(label.into());
 
         if let Some(shortcut) = kbd {
             btn = btn.child(
@@ -899,7 +1148,7 @@ impl AnvilScribeApp {
                     .child(label),
             )
             .when(selected, |d| {
-                d.child(div().text_color(t.brand_text).child("\u{2713}"))
+                d.child(icon(Icon::Check, 13.0, t.brand_text))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 on_pick(this, cx);
@@ -924,6 +1173,7 @@ impl AnvilScribeApp {
         let memo_count = self.workspace.memos.len();
         let profile_count = self.workspace.all_profiles().len();
         let is_settings = self.active_tab == WorkspaceTab::Settings;
+        let is_recording = self.workspace.is_recording();
 
         let nav_tab = |id: &'static str, label: String, tab: WorkspaceTab, cx: &mut Context<Self>| {
             let selected = self.active_tab == tab;
@@ -998,7 +1248,7 @@ impl AnvilScribeApp {
                     .h(px(1.0))
                     .bg(t.glass_specular),
             )
-            // Left: Brand mark + Anvil Scribe + Route status pill
+            // Left: Brand mark + Anvil Scribe + Route pill (+ active REC badge when recording)
             .child(
                 div()
                     .flex()
@@ -1037,7 +1287,8 @@ impl AnvilScribeApp {
                                     .whitespace_nowrap()
                                     .child(RouteMode::Fixture.label()),
                             ),
-                    ),
+                    )
+                    .when(is_recording, |row| row.child(self.render_recording_badge())),
             )
             // Center: Floating segmented tabs
             .child(
@@ -1066,52 +1317,26 @@ impl AnvilScribeApp {
                         cx,
                     )),
             )
-            // Right: Settings button
-            .child(
-                div()
-                    .id("settings-trigger")
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if is_settings { t.brand } else { t.border_strong })
-                    .bg(t.glass_strong)
-                    .text_color(t.text)
-                    .text_size(rems(0.78))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .hover(move |s| s.border_color(t.link).bg(t.raised))
-                    .child("\u{2699}")
-                    .child("Settings")
-                    .when(is_settings, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left(px(6.0))
-                                .right(px(6.0))
-                                .h(px(2.0))
-                                .rounded(px(2.0))
-                                .bg(t.brand),
-                        )
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_menu = OpenMenu::None;
-                        this.active_tab = if this.active_tab == WorkspaceTab::Settings {
-                            WorkspaceTab::Compose
-                        } else {
-                            WorkspaceTab::Settings
-                        };
-                        cx.notify();
-                    })),
-            )
+            // Right: Icon-only Settings gear button with hover tooltip
+            .child(self.icon_button(
+                "settings-trigger",
+                Icon::Gear,
+                "Settings",
+                None,
+                ButtonKind::Default,
+                is_settings,
+                false,
+                |this, _, _, cx| {
+                    this.open_menu = OpenMenu::None;
+                    this.active_tab = if this.active_tab == WorkspaceTab::Settings {
+                        WorkspaceTab::Compose
+                    } else {
+                        WorkspaceTab::Settings
+                    };
+                    cx.notify();
+                },
+                cx,
+            ))
     }
 
     // -----------------------------------------------------------------------
@@ -1132,7 +1357,6 @@ impl AnvilScribeApp {
     fn render_source_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let memo = self.workspace.active_memo();
-        let memo_id = memo.id.clone();
         let origin_label = memo.origin.label();
         let training_excluded = memo.is_training_excluded();
         let has_transcript = !memo.transcript.trim().is_empty();
@@ -1142,31 +1366,34 @@ impl AnvilScribeApp {
         let steering_over = steering_bytes > FIXTURE_LIMITS.steering_bytes;
 
         let blocker = self.workspace.rewrite_blocker();
+        let is_recording = self.workspace.is_recording();
         let locked = self.workspace.workspace_locked();
-        let can_cancel = self.workspace.pending_rewrite.is_some();
+        let can_cancel = self.workspace.pending_rewrite.is_some() || is_recording;
         let has_sample = self.workspace.sample_audio.is_some();
         let can_transcribe = has_sample
-            && self.workspace.pending_rewrite.is_none()
+            && !locked
             && self.workspace.candidate_transcript.is_none();
 
-        let (audio_icon, audio_tone, audio_text) = match &self.workspace.sample_audio {
-            None => ("\u{24d8}", StatusTone::Info, "No audio chosen.".to_string()),
-            Some(audio) => {
-                let secs = format!("{:.1} seconds", audio.duration_ms as f32 / 1000.0);
-                if self.workspace.candidate_transcript.is_some() {
-                    (
-                        "\u{24d8}",
-                        StatusTone::Info,
-                        format!(
-                            "Audio ready: {secs} of WAV. Replace or keep the waiting transcript."
-                        ),
-                    )
-                } else {
-                    (
-                        "\u{2713}",
-                        StatusTone::Success,
-                        format!("Audio ready: {secs} of WAV."),
-                    )
+        let (audio_icon, audio_tone, audio_text) = if is_recording {
+            (
+                "\u{25cf}",
+                StatusTone::Warning,
+                "Streaming live preview\u{2026}".to_string(),
+            )
+        } else {
+            match &self.workspace.sample_audio {
+                None => ("\u{24d8}", StatusTone::Info, "Ready to record or import WAV.".to_string()),
+                Some(audio) => {
+                    let secs = format!("{:.1}s", audio.duration_ms as f32 / 1000.0);
+                    if self.workspace.candidate_transcript.is_some() {
+                        (
+                            "\u{24d8}",
+                            StatusTone::Info,
+                            format!("WAV ready ({secs}). Review waiting transcript below."),
+                        )
+                    } else {
+                        ("\u{2713}", StatusTone::Success, format!("Sample WAV ready ({secs})."))
+                    }
                 }
             }
         };
@@ -1206,7 +1433,7 @@ impl AnvilScribeApp {
                     .h(px(1.0))
                     .bg(t.glass_specular),
             )
-            // Pane header: Source + Origin + New + Delete
+            // Pane header: Source + Origin + REC badge (when active) + NewMemo icon (NO Delete here!)
             .child(
                 div()
                     .flex()
@@ -1243,12 +1470,14 @@ impl AnvilScribeApp {
                             .flex_shrink_0()
                             .items_center()
                             .gap(px(6.0))
-                            .child(self.button(
+                            .when(is_recording, |row| row.child(self.render_recording_badge()))
+                            .child(self.icon_button(
                                 "btn-compose-new",
-                                "New",
+                                Icon::NewMemo,
+                                "New memo",
                                 None,
                                 ButtonKind::Default,
-                                true,
+                                false,
                                 locked,
                                 |this, _, _, cx| {
                                     this.open_menu = OpenMenu::None;
@@ -1258,26 +1487,10 @@ impl AnvilScribeApp {
                                     cx.notify();
                                 },
                                 cx,
-                            ))
-                            .child(self.button(
-                                "btn-compose-delete",
-                                "Delete",
-                                None,
-                                ButtonKind::Subtle,
-                                true,
-                                locked,
-                                move |this, _, _, cx| {
-                                    this.open_menu = OpenMenu::None;
-                                    this.workspace.delete_memo(&memo_id, unix_now_ms());
-                                    this.sync_active_memo_to_inputs(cx);
-                                    this.page_feedback = None;
-                                    cx.notify();
-                                },
-                                cx,
                             )),
                     ),
             )
-            // Capture strip (synthetic sample WAV + Transcribe)
+            // Compact Capture bar: Mic/Stop + Upload WAV + Transcribe Waveform icons
             .child(
                 div()
                     .flex()
@@ -1287,52 +1500,95 @@ impl AnvilScribeApp {
                     .justify_between()
                     .gap(px(8.0))
                     .px(px(10.0))
-                    .py(px(7.0))
+                    .py(px(6.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(t.border)
-                    .bg(t.raised)
+                    .border_color(if is_recording { t.bad } else { t.border })
+                    .bg(if is_recording { t.bad_tint } else { t.raised })
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(self.button(
-                                "btn-load-sample",
-                                "Load sample WAV",
-                                None,
-                                ButtonKind::Default,
-                                true,
-                                can_cancel,
-                                |this, _, _, cx| {
-                                    this.open_menu = OpenMenu::None;
-                                    this.workspace.load_sample_audio(unix_now_ms());
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(self.button(
-                                "btn-transcribe",
-                                "Transcribe",
-                                None,
-                                ButtonKind::Default,
-                                true,
-                                !can_transcribe,
-                                |this, _, _, cx| {
-                                    this.open_menu = OpenMenu::None;
-                                    if this.workspace.transcribe_sample_audio(unix_now_ms()) {
-                                        this.sync_active_memo_to_inputs(cx);
-                                    }
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
+                            .when(!is_recording, |row| {
+                                row.child(self.icon_button(
+                                    "btn-record-start",
+                                    Icon::Mic,
+                                    "Record live transcript (synthetic preview)",
+                                    None,
+                                    ButtonKind::Default,
+                                    false,
+                                    locked,
+                                    |this, _, _, cx| this.start_live_recording(cx),
+                                    cx,
+                                ))
+                                .child(self.icon_button(
+                                    "btn-load-sample",
+                                    Icon::Upload,
+                                    "Import sample WAV",
+                                    None,
+                                    ButtonKind::Default,
+                                    false,
+                                    locked,
+                                    |this, _, _, cx| {
+                                        this.open_menu = OpenMenu::None;
+                                        this.workspace.load_sample_audio(unix_now_ms());
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(self.icon_button(
+                                    "btn-transcribe",
+                                    Icon::Waveform,
+                                    "Transcribe audio",
+                                    None,
+                                    ButtonKind::Default,
+                                    false,
+                                    !can_transcribe,
+                                    |this, _, _, cx| {
+                                        this.open_menu = OpenMenu::None;
+                                        if this.workspace.transcribe_sample_audio(unix_now_ms()) {
+                                            this.sync_active_memo_to_inputs(cx);
+                                        }
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                            })
+                            .when(is_recording, |row| {
+                                row.child(self.button(
+                                    "btn-record-stop",
+                                    "Stop",
+                                    Some(Icon::Stop),
+                                    None,
+                                    ButtonKind::Danger,
+                                    true,
+                                    false,
+                                    |this, _, _, cx| this.stop_live_recording(cx),
+                                    cx,
+                                ))
+                                .child(self.button(
+                                    "btn-record-cancel",
+                                    "Cancel",
+                                    None,
+                                    None,
+                                    ButtonKind::Default,
+                                    true,
+                                    false,
+                                    |this, _, _, cx| this.cancel_live_recording(cx),
+                                    cx,
+                                ))
+                            }),
                     )
                     .child(
                         div()
                             .text_size(rems(0.75))
-                            .text_color(self.status_color(audio_tone))
+                            .text_color(if is_recording {
+                                t.bad
+                            } else {
+                                self.status_color(audio_tone)
+                            })
                             .child(format!("{audio_icon} {audio_text}")),
                     ),
             )
@@ -1383,6 +1639,7 @@ impl AnvilScribeApp {
                                     "btn-replace-transcript",
                                     "Replace transcript",
                                     None,
+                                    None,
                                     ButtonKind::Primary,
                                     true,
                                     false,
@@ -1397,6 +1654,7 @@ impl AnvilScribeApp {
                                     "btn-keep-existing",
                                     "Keep existing",
                                     None,
+                                    None,
                                     ButtonKind::Default,
                                     true,
                                     false,
@@ -1409,7 +1667,7 @@ impl AnvilScribeApp {
                         ),
                 )
             })
-            // Side-by-side Profile & Model dropdowns (Profile change auto-selects its default model)
+            // Side-by-side Profile & Model dropdowns
             .child(
                 div()
                     .flex()
@@ -1427,7 +1685,7 @@ impl AnvilScribeApp {
                         d.child(div().text_size(rems(0.74)).text_color(t.muted).child(desc))
                     }),
             )
-            // Transcript header: label + Copy + Share + UTF-8 byte meter
+            // Transcript header: label + icon-only Copy & Share + UTF-8 byte meter
             .child(
                 div()
                     .flex()
@@ -1440,7 +1698,7 @@ impl AnvilScribeApp {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .text_size(rems(0.85))
@@ -1448,12 +1706,17 @@ impl AnvilScribeApp {
                                     .text_color(t.text)
                                     .child("Transcript"),
                             )
-                            .child(self.button(
+                            .child(self.icon_button(
                                 "btn-copy-transcript",
-                                "Copy",
+                                if self.is_copied_flash("compose-transcript") {
+                                    Icon::Check
+                                } else {
+                                    Icon::Copy
+                                },
+                                "Copy transcript",
                                 None,
                                 ButtonKind::Subtle,
-                                true,
+                                self.is_copied_flash("compose-transcript"),
                                 !has_transcript,
                                 |this, _, _, cx| {
                                     let text = this.workspace.active_memo().transcript.clone();
@@ -1462,16 +1725,17 @@ impl AnvilScribeApp {
                                         StatusTone::Success,
                                         "Transcript copied to clipboard.".to_string(),
                                     ));
-                                    cx.notify();
+                                    this.flash_copied("compose-transcript", cx);
                                 },
                                 cx,
                             ))
-                            .child(self.button(
+                            .child(self.icon_button(
                                 "btn-share-transcript",
-                                "Share",
+                                Icon::Share,
+                                "Share transcript",
                                 None,
                                 ButtonKind::Subtle,
-                                true,
+                                false,
                                 !has_transcript,
                                 |this, event, window, cx| {
                                     let text = this.workspace.active_memo().transcript.clone();
@@ -1499,7 +1763,31 @@ impl AnvilScribeApp {
                             )),
                     ),
             )
-            // Multi-line Transcript editor
+            // Active recording live-listening banner right above Transcript box
+            .when(is_recording, |pane| {
+                pane.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(t.bad)
+                        .bg(t.bad_tint)
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(rems(0.72))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.bad)
+                                .child("Listening \u{2014} live transcript (synthetic preview)"),
+                        ),
+                )
+            })
+            // Multi-line Transcript editor (gets red active-recording border when recording)
             .child(
                 div()
                     .flex()
@@ -1544,7 +1832,7 @@ impl AnvilScribeApp {
                 div()
                     .flex()
                     .flex_col()
-                    .max_h(px(74.0))
+                    .max_h(px(72.0))
                     .child(self.steering_input.clone()),
             )
             // Rewrite + Cancel CTA row
@@ -1557,6 +1845,7 @@ impl AnvilScribeApp {
                     .child(self.button(
                         "btn-rewrite",
                         "Rewrite",
+                        None,
                         Some("\u{2318}\u{21b5}"),
                         ButtonKind::Primary,
                         false,
@@ -1570,12 +1859,17 @@ impl AnvilScribeApp {
                         "btn-cancel",
                         "Cancel",
                         None,
+                        None,
                         ButtonKind::Default,
                         false,
                         !can_cancel,
                         |this, _, _, cx| {
-                            this.workspace.cancel_rewrite();
-                            cx.notify();
+                            if this.workspace.is_recording() {
+                                this.cancel_live_recording(cx);
+                            } else {
+                                this.workspace.cancel_rewrite();
+                                cx.notify();
+                            }
                         },
                         cx,
                     )),
@@ -1589,7 +1883,11 @@ impl AnvilScribeApp {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(self.status_color(status_tone))
+                    .text_color(if is_recording {
+                        t.bad
+                    } else {
+                        self.status_color(status_tone)
+                    })
                     .child(format!("{status_icon} {status_text}")),
             )
     }
@@ -1874,7 +2172,7 @@ impl AnvilScribeApp {
     }
 
     // -----------------------------------------------------------------------
-    // Right True Editorial Notebook Sheet (zero "Draft" boilerplate)
+    // Right True Editorial Notebook Sheet (crisp icon bar, physical page tabs)
 
     fn render_notebook_pane(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
@@ -1911,7 +2209,6 @@ impl AnvilScribeApp {
         let ruled_line_color = t.nb_ruled_line;
         let show_rules = self.ruled_paper;
 
-        // Physical page-index tabs along the top edge of the notebook
         let page_tabs: Vec<AnyElement> = outputs
             .iter()
             .map(|output| {
@@ -1969,7 +2266,6 @@ impl AnvilScribeApp {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            // Top edge physical notebook page-index tabs
             .when(!page_tabs.is_empty(), |col| {
                 col.child(
                     div()
@@ -1982,7 +2278,6 @@ impl AnvilScribeApp {
                         .children(page_tabs),
                 )
             })
-            // Tactile Notebook sheet container
             .child(
                 div()
                     .relative()
@@ -1997,7 +2292,6 @@ impl AnvilScribeApp {
                     .border_color(t.nb_border)
                     .bg(t.nb_sheet)
                     .shadow(t.notebook_shadow())
-                    // Specular paper edge highlight
                     .child(
                         div()
                             .absolute()
@@ -2007,7 +2301,6 @@ impl AnvilScribeApp {
                             .h(px(1.0))
                             .bg(t.glass_specular),
                     )
-                    // Paper interior with full-height 3px amber left spine margin rule
                     .child(
                         div()
                             .flex()
@@ -2016,9 +2309,8 @@ impl AnvilScribeApp {
                             .min_w_0()
                             .min_h_0()
                             .bg(t.nb_paper)
-                            // Warm amber spine margin rule
+                            // Warm amber left spine margin rule
                             .child(div().w(px(3.0)).flex_shrink_0().bg(t.nb_margin))
-                            // Writing surface column
                             .child(
                                 div()
                                     .flex()
@@ -2052,9 +2344,13 @@ impl AnvilScribeApp {
                                                             .child(model_line),
                                                     )
                                                     .when_some(
-                                                        selected_output.as_ref().map(|o| o.target_model.clone()),
+                                                        selected_output
+                                                            .as_ref()
+                                                            .map(|o| o.target_model.clone()),
                                                         |row, tmodel| {
-                                                            row.child(self.pill(tmodel, PillTone::Neutral))
+                                                            row.child(
+                                                                self.pill(tmodel, PillTone::Neutral),
+                                                            )
                                                         },
                                                     ),
                                             )
@@ -2062,7 +2358,7 @@ impl AnvilScribeApp {
                                                 row.child(self.pill("Edited since run", PillTone::Warn))
                                             }),
                                     )
-                                    // Scrollable ruled paper page body
+                                    // Scrollable ruled paper body
                                     .child(
                                         div()
                                             .relative()
@@ -2071,37 +2367,41 @@ impl AnvilScribeApp {
                                             .flex_1()
                                             .min_w_0()
                                             .min_h_0()
-                                            // Subtle horizontal ruled lines painted behind text
                                             .when(show_rules, |area| {
                                                 area.child(
                                                     div()
                                                         .absolute()
                                                         .inset_0()
-                                                        .child(canvas(
-                                                            |_, _, _| (),
-                                                            move |bounds, _, window, _| {
-                                                                let step = f32::from(line_step).max(18.0);
-                                                                let mut y = 14.0 + step;
-                                                                let h = f32::from(bounds.size.height);
-                                                                while y < h - 4.0 {
-                                                                    window.paint_quad(fill(
-                                                                        Bounds::new(
-                                                                            point(
-                                                                                bounds.left(),
-                                                                                bounds.top() + px(y),
+                                                        .child(
+                                                            canvas(
+                                                                |_, _, _| (),
+                                                                move |bounds, _, window, _| {
+                                                                    let step = f32::from(line_step)
+                                                                        .max(18.0);
+                                                                    let mut y = 14.0 + step;
+                                                                    let h =
+                                                                        f32::from(bounds.size.height);
+                                                                    while y < h - 4.0 {
+                                                                        window.paint_quad(fill(
+                                                                            Bounds::new(
+                                                                                point(
+                                                                                    bounds.left(),
+                                                                                    bounds.top()
+                                                                                        + px(y),
+                                                                                ),
+                                                                                size(
+                                                                                    bounds.size.width,
+                                                                                    px(1.0),
+                                                                                ),
                                                                             ),
-                                                                            size(
-                                                                                bounds.size.width,
-                                                                                px(1.0),
-                                                                            ),
-                                                                        ),
-                                                                        ruled_line_color,
-                                                                    ));
-                                                                    y += step;
-                                                                }
-                                                            },
-                                                        )
-                                                        .size_full()),
+                                                                            ruled_line_color,
+                                                                        ));
+                                                                        y += step;
+                                                                    }
+                                                                },
+                                                            )
+                                                            .size_full(),
+                                                        ),
                                                 )
                                             })
                                             .child(
@@ -2124,7 +2424,7 @@ impl AnvilScribeApp {
                                                     }),
                                             ),
                                     )
-                                    // Bottom notebook page action bar: Copy, Share, Re-run, Delete
+                                    // Bottom notebook page icon bar: Copy (⌘⇧C), Share, Re-run, Delete page
                                     .child(
                                         div()
                                             .flex()
@@ -2134,7 +2434,7 @@ impl AnvilScribeApp {
                                             .justify_between()
                                             .gap(px(8.0))
                                             .px(px(16.0))
-                                            .py(px(10.0))
+                                            .py(px(9.0))
                                             .border_t_1()
                                             .border_color(t.nb_rule)
                                             .bg(t.nb_sheet)
@@ -2142,12 +2442,16 @@ impl AnvilScribeApp {
                                                 div()
                                                     .flex()
                                                     .flex_row()
-                                                    .flex_wrap()
                                                     .items_center()
-                                                    .gap(px(7.0))
-                                                    .child(self.button(
+                                                    .gap(px(6.0))
+                                                    .child(self.icon_button(
                                                         "btn-page-copy",
-                                                        "Copy",
+                                                        if self.is_copied_flash("notebook-page") {
+                                                            Icon::Check
+                                                        } else {
+                                                            Icon::Copy
+                                                        },
+                                                        "Copy (\u{2318}\u{21e7}C)",
                                                         Some("\u{2318}\u{21e7}C"),
                                                         ButtonKind::Primary,
                                                         false,
@@ -2157,8 +2461,9 @@ impl AnvilScribeApp {
                                                         },
                                                         cx,
                                                     ))
-                                                    .child(self.button(
+                                                    .child(self.icon_button(
                                                         "btn-page-share",
+                                                        Icon::Share,
                                                         "Share",
                                                         None,
                                                         ButtonKind::Default,
@@ -2181,9 +2486,10 @@ impl AnvilScribeApp {
                                                         },
                                                         cx,
                                                     ))
-                                                    .child(self.button(
+                                                    .child(self.icon_button(
                                                         "btn-page-rerun",
-                                                        "Re-run",
+                                                        Icon::Refresh,
+                                                        "Re-run / Redraft",
                                                         None,
                                                         ButtonKind::Default,
                                                         false,
@@ -2193,15 +2499,18 @@ impl AnvilScribeApp {
                                                         },
                                                         cx,
                                                     ))
-                                                    .child(self.button(
+                                                    .child(self.icon_button(
                                                         "btn-page-delete",
-                                                        "Delete",
+                                                        Icon::Trash,
+                                                        "Delete output page",
                                                         None,
-                                                        ButtonKind::Danger,
+                                                        ButtonKind::Subtle,
                                                         false,
                                                         !has_page,
                                                         move |this, _, _, cx| {
-                                                            if let Some(out_id) = active_out_id.clone() {
+                                                            if let Some(out_id) =
+                                                                active_out_id.clone()
+                                                            {
                                                                 this.workspace
                                                                     .delete_output(&memo_id, &out_id);
                                                                 this.page_feedback = None;
@@ -2214,7 +2523,7 @@ impl AnvilScribeApp {
                                             .when_some(feedback, |bar, (tone, msg)| {
                                                 bar.child(
                                                     div()
-                                                        .text_size(rems(0.76))
+                                                        .text_size(rems(0.75))
                                                         .text_color(self.status_color(tone))
                                                         .child(msg),
                                                 )
@@ -2226,7 +2535,7 @@ impl AnvilScribeApp {
     }
 
     // -----------------------------------------------------------------------
-    // History view — Compact Collapsible Roll-up / Roll-down Table
+    // History view — Compact Collapsible Table with Crisp Icon Actions
 
     fn render_history_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
@@ -2264,7 +2573,6 @@ impl AnvilScribeApp {
                         gpui::transparent_black()
                     });
 
-                // Compact collapsed header row
                 row_container = row_container.child(
                     div()
                         .id(SharedString::from(format!("hist-row-{memo_id}")))
@@ -2273,7 +2581,7 @@ impl AnvilScribeApp {
                         .items_center()
                         .gap(px(10.0))
                         .px(px(12.0))
-                        .py(px(9.0))
+                        .py(px(8.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.raised))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2361,7 +2669,7 @@ impl AnvilScribeApp {
                                     col.child(self.pill("Excluded", PillTone::Warn))
                                 }),
                         )
-                        // Column 4: Quick row actions (Open, Delete)
+                        // Column 4: Quick row actions (Open + Trash icon)
                         .child(
                             div()
                                 .flex()
@@ -2369,11 +2677,12 @@ impl AnvilScribeApp {
                                 .items_center()
                                 .justify_end()
                                 .gap(px(6.0))
-                                .w(px(126.0))
+                                .w(px(108.0))
                                 .flex_shrink_0()
                                 .child(self.button(
                                     format!("btn-hist-open-{open_id}"),
                                     "Open",
+                                    None,
                                     None,
                                     if is_active {
                                         ButtonKind::Primary
@@ -2392,12 +2701,13 @@ impl AnvilScribeApp {
                                     },
                                     cx,
                                 ))
-                                .child(self.button(
+                                .child(self.icon_button(
                                     format!("btn-hist-del-{del_memo_id}"),
-                                    "Delete",
+                                    Icon::Trash,
+                                    "Delete memo",
                                     None,
                                     ButtonKind::Danger,
-                                    true,
+                                    false,
                                     locked,
                                     move |this, _, _, cx| {
                                         this.expanded_history_memos.remove(&del_memo_id);
@@ -2410,7 +2720,6 @@ impl AnvilScribeApp {
                         ),
                 );
 
-                // Expanded inline drawer
                 if is_expanded {
                     row_container =
                         row_container.child(self.render_history_expanded_drawer(&memo, cx));
@@ -2434,7 +2743,6 @@ impl AnvilScribeApp {
             .border_color(t.border)
             .bg(t.glass)
             .shadow(t.glass_shadow())
-            // Header
             .child(
                 div()
                     .flex()
@@ -2467,9 +2775,10 @@ impl AnvilScribeApp {
                             .items_center()
                             .gap(px(8.0))
                             .child(div().w(px(210.0)).child(self.search_input.clone()))
-                            .child(self.button(
+                            .child(self.icon_button(
                                 "btn-new-memo",
-                                "+ New memo",
+                                Icon::NewMemo,
+                                "New memo",
                                 None,
                                 ButtonKind::Primary,
                                 false,
@@ -2492,7 +2801,6 @@ impl AnvilScribeApp {
                         .child("\u{24d8} Finish or cancel active work in Compose before switching memos."),
                 )
             })
-            // Collapsible Table Surface
             .child(
                 div()
                     .flex()
@@ -2505,7 +2813,6 @@ impl AnvilScribeApp {
                     .border_1()
                     .border_color(t.border)
                     .bg(t.bg)
-                    // Subtle Table Header
                     .child(
                         div()
                             .flex()
@@ -2526,13 +2833,12 @@ impl AnvilScribeApp {
                             .child(div().w(px(155.0)).flex_shrink_0().child("ORIGIN"))
                             .child(
                                 div()
-                                    .w(px(126.0))
+                                    .w(px(108.0))
                                     .flex_shrink_0()
                                     .text_right()
                                     .child("ACTIONS"),
                             ),
                     )
-                    // Scrollable table body
                     .child(
                         div()
                             .id("history-table-scroll")
@@ -2590,6 +2896,8 @@ impl AnvilScribeApp {
         let transcript_for_share = memo.transcript.clone();
         let fb_id_copy = memo_id.clone();
         let fb_id_share = memo_id.clone();
+        let tr_flash_key = format!("hist-tr-{memo_id}");
+        let tr_flash_key_cb = tr_flash_key.clone();
 
         let output_tabs: Vec<AnyElement> = memo
             .outputs
@@ -2639,7 +2947,7 @@ impl AnvilScribeApp {
             .border_t_1()
             .border_color(t.border)
             .bg(t.surface)
-            // 1. Full Transcript block with Copy & Share
+            // 1. Full Transcript with Copy & Share icon buttons
             .child(
                 div()
                     .flex()
@@ -2663,13 +2971,18 @@ impl AnvilScribeApp {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(6.0))
-                                    .child(self.button(
+                                    .gap(px(5.0))
+                                    .child(self.icon_button(
                                         format!("btn-hist-copy-tr-{memo_id}"),
-                                        "Copy",
+                                        if self.is_copied_flash(&tr_flash_key) {
+                                            Icon::Check
+                                        } else {
+                                            Icon::Copy
+                                        },
+                                        "Copy transcript",
                                         None,
                                         ButtonKind::Default,
-                                        true,
+                                        self.is_copied_flash(&tr_flash_key),
                                         !has_transcript,
                                         move |this, _, _, cx| {
                                             this.copy_text_to_clipboard(
@@ -2681,16 +2994,17 @@ impl AnvilScribeApp {
                                                 StatusTone::Success,
                                                 "Transcript copied.".to_string(),
                                             ));
-                                            cx.notify();
+                                            this.flash_copied(tr_flash_key_cb.clone(), cx);
                                         },
                                         cx,
                                     ))
-                                    .child(self.button(
+                                    .child(self.icon_button(
                                         format!("btn-hist-share-tr-{memo_id}"),
-                                        "Share",
+                                        Icon::Share,
+                                        "Share transcript",
                                         None,
                                         ButtonKind::Default,
-                                        true,
+                                        false,
                                         !has_transcript,
                                         move |this, event, window, cx| {
                                             let (tone, msg) = this.handle_share(
@@ -2723,7 +3037,7 @@ impl AnvilScribeApp {
                             }),
                     ),
             )
-            // 2. Generated Outputs tabs + active output panel with Copy, Share, Re-run, Delete
+            // 2. Generated Outputs tabs + active output panel with crisp icon buttons
             .when_some(selected_out, |drawer, out| {
                 let out_mid = memo_id.clone();
                 let out_id_del = out.id.clone();
@@ -2735,6 +3049,8 @@ impl AnvilScribeApp {
                 let out_text_share = out.text.clone();
                 let fb_copy_id = memo_id.clone();
                 let fb_share_id = memo_id.clone();
+                let out_flash_key = format!("hist-out-{}-{}", memo_id, out.id);
+                let out_flash_key_cb = out_flash_key.clone();
                 let model_ident = out.mode.format_model_identity(&out.identity);
 
                 drawer.child(
@@ -2790,15 +3106,19 @@ impl AnvilScribeApp {
                             div()
                                 .flex()
                                 .flex_row()
-                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(self.button(
+                                .child(self.icon_button(
                                     format!("btn-hist-copy-out-{}-{}", memo_id, out.id),
-                                    "Copy",
+                                    if self.is_copied_flash(&out_flash_key) {
+                                        Icon::Check
+                                    } else {
+                                        Icon::Copy
+                                    },
+                                    "Copy output",
                                     None,
                                     ButtonKind::Primary,
-                                    true,
+                                    false,
                                     false,
                                     move |this, _, _, cx| {
                                         this.copy_text_to_clipboard(out_text_copy.clone(), cx);
@@ -2807,16 +3127,17 @@ impl AnvilScribeApp {
                                             StatusTone::Success,
                                             "Output copied.".to_string(),
                                         ));
-                                        cx.notify();
+                                        this.flash_copied(out_flash_key_cb.clone(), cx);
                                     },
                                     cx,
                                 ))
-                                .child(self.button(
+                                .child(self.icon_button(
                                     format!("btn-hist-share-out-{}-{}", memo_id, out.id),
-                                    "Share",
+                                    Icon::Share,
+                                    "Share output",
                                     None,
                                     ButtonKind::Default,
-                                    true,
+                                    false,
                                     false,
                                     move |this, event, window, cx| {
                                         let (tone, msg) = this.handle_share(
@@ -2831,12 +3152,13 @@ impl AnvilScribeApp {
                                     },
                                     cx,
                                 ))
-                                .child(self.button(
+                                .child(self.icon_button(
                                     format!("btn-hist-rerun-out-{}-{}", memo_id, out.id),
-                                    "Re-run",
+                                    Icon::Refresh,
+                                    "Re-run / Redraft",
                                     None,
                                     ButtonKind::Default,
-                                    true,
+                                    false,
                                     !has_transcript || self.workspace.workspace_locked(),
                                     move |this, _, _, cx| {
                                         match this.workspace.reencode_memo(
@@ -2865,12 +3187,13 @@ impl AnvilScribeApp {
                                     },
                                     cx,
                                 ))
-                                .child(self.button(
+                                .child(self.icon_button(
                                     format!("btn-hist-del-out-{}-{}", memo_id, out.id),
-                                    "Delete",
+                                    Icon::Trash,
+                                    "Delete output",
                                     None,
                                     ButtonKind::Danger,
-                                    true,
+                                    false,
                                     false,
                                     move |this, _, _, cx| {
                                         this.workspace.delete_output(&out_mid, &out_id_del);
@@ -2923,6 +3246,7 @@ impl AnvilScribeApp {
                             .child(self.button(
                                 format!("btn-hist-gen-{memo_id}"),
                                 "Generate",
+                                None,
                                 None,
                                 ButtonKind::Primary,
                                 true,
@@ -3204,50 +3528,297 @@ impl AnvilScribeApp {
     }
 
     // -----------------------------------------------------------------------
-    // Profiles view — Gallery with per-profile Default Model on built-ins & custom
+    // Profiles View — Clean Master-Detail Layout (Left Slim List + Right Detail)
 
     fn render_profiles_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
-        let profiles = self.workspace.all_profiles();
-        let selected_profile_id = self.workspace.active_memo().selected_profile_id.clone();
+        let all = self.workspace.all_profiles();
+        let builtins: Vec<_> = all.iter().filter(|p| p.builtin).cloned().collect();
+        let customs: Vec<_> = all.iter().filter(|p| !p.builtin).cloned().collect();
         let show_form = self.creating_profile || self.editing_profile_id.is_some();
 
-        let cards: Vec<AnyElement> = profiles
+        let selected_profile = self
+            .workspace
+            .find_profile(&self.selected_profile_detail_id)
+            .or_else(|| all.into_iter().next());
+
+        let render_sidebar_row = |profile: crate::core::ScribeProfile, cx: &mut Context<Self>| {
+            let pid = profile.id.clone();
+            let is_selected = !show_form && self.selected_profile_detail_id == pid;
+            let custom_model_tag = profile
+                .default_target
+                .as_deref()
+                .and_then(|tid| self.workspace.find_target(tid))
+                .map(|tg| tg.model);
+
+            div()
+                .id(SharedString::from(format!("prof-list-row-{pid}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(if is_selected {
+                    t.brand_border
+                } else {
+                    gpui::transparent_black()
+                })
+                .bg(if is_selected {
+                    t.brand_tint
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_color(if is_selected { t.text } else { t.muted })
+                .text_size(rems(0.84))
+                .font_weight(if is_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .cursor_pointer()
+                .hover(move |s| s.text_color(t.text).bg(t.raised))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(3.0))
+                                .h(px(13.0))
+                                .rounded(px(2.0))
+                                .flex_shrink_0()
+                                .bg(if is_selected {
+                                    t.brand
+                                } else {
+                                    gpui::transparent_black()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(profile.label),
+                        ),
+                )
+                .when_some(custom_model_tag, |row, tag| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono_font_family())
+                            .text_size(rems(0.66))
+                            .text_color(t.muted)
+                            .child(tag),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_menu = OpenMenu::None;
+                    this.workspace.clear_error();
+                    this.creating_profile = false;
+                    this.editing_profile_id = None;
+                    this.selected_profile_detail_id = pid.clone();
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
+        let builtin_rows: Vec<AnyElement> = builtins
             .into_iter()
-            .map(|profile| {
-                let p_id = profile.id.clone();
-                let use_id = profile.id.clone();
-                let inspect_id = profile.id.clone();
-                let dup_id = profile.id.clone();
-                let edit_id = profile.id.clone();
-                let del_id = profile.id.clone();
+            .map(|p| render_sidebar_row(p, cx))
+            .collect();
+        let custom_rows: Vec<AnyElement> = customs
+            .into_iter()
+            .map(|p| render_sidebar_row(p, cx))
+            .collect();
 
-                let active = selected_profile_id == p_id;
-                let expanded = self.expanded_profile_id.as_deref() == Some(p_id.as_str());
-                let target_label = self.target_display_label(profile.default_target.as_deref());
+        let right_pane: AnyElement = if show_form {
+            self.render_profile_editor_panel(cx).into_any_element()
+        } else if let Some(profile) = selected_profile {
+            self.render_profile_detail_panel(&profile, cx)
+                .into_any_element()
+        } else {
+            div()
+                .text_size(rems(0.88))
+                .text_color(t.muted)
+                .child("Select a profile from the sidebar.")
+                .into_any_element()
+        };
 
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(14.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.glass)
+            .shadow(t.glass_shadow())
+            // Left Pane: Slim Liquid Glass Profile Sidebar (~250px)
+            .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .p(px(14.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(if active { t.brand } else { t.border })
-                    .bg(if active { t.brand_tint } else { t.bg })
+                    .w(px(250.0))
+                    .flex_shrink_0()
+                    .min_h_0()
+                    .border_r_1()
+                    .border_color(t.border)
+                    .bg(t.surface)
+                    // Sidebar header: Profiles + icon-only + button
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .text_size(rems(1.02))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child("Profiles"),
+                            )
+                            .child(self.icon_button(
+                                "btn-new-profile",
+                                Icon::Plus,
+                                "New profile",
+                                None,
+                                ButtonKind::Primary,
+                                false,
+                                false,
+                                |this, _, _, cx| this.begin_create_profile(cx),
+                                cx,
+                            )),
+                    )
+                    // Scrollable grouped list
+                    .child(
+                        div()
+                            .id("profiles-sidebar-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p(px(10.0))
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .pt(px(2.0))
+                                    .pb(px(3.0))
+                                    .font_family(mono_font_family())
+                                    .text_size(rems(0.68))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.brand_text)
+                                    .child("BUILT-IN"),
+                            )
+                            .children(builtin_rows)
+                            .when(!custom_rows.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .px(px(10.0))
+                                        .pt(px(12.0))
+                                        .pb(px(3.0))
+                                        .font_family(mono_font_family())
+                                        .text_size(rems(0.68))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.brand_text)
+                                        .child("CUSTOM"),
+                                )
+                                .children(custom_rows)
+                            }),
+                    ),
+            )
+            // Right Pane: Focused Single-Profile Detail / Editor
+            .child(
+                div()
+                    .id("profiles-detail-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(20.0))
+                    .gap(px(14.0))
+                    .when_some(self.workspace.last_error.clone(), |d, err| {
+                        d.child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(t.warn_border)
+                                .bg(t.bg)
+                                .text_size(rems(0.84))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.warn)
+                                .child(format!("\u{26a0} {err}")),
+                        )
+                    })
+                    .child(right_pane),
+            )
+    }
+
+    fn render_profile_detail_panel(
+        &self,
+        profile: &crate::core::ScribeProfile,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme();
+        let pid = profile.id.clone();
+        let use_id = profile.id.clone();
+        let dup_id = profile.id.clone();
+        let edit_id = profile.id.clone();
+        let del_id = profile.id.clone();
+        let prompt_for_copy = profile.prompt.clone();
+        let prompt_flash_key = format!("prof-prompt-{pid}");
+        let prompt_flash_key_cb = prompt_flash_key.clone();
+
+        let is_compose_active = self.workspace.active_memo().selected_profile_id == pid;
+        let target_label = self.target_display_label(profile.default_target.as_deref());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            // Header row: Name + Built-in/Custom pill + Actions
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .pb(px(12.0))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(rems(1.00))
+                                    .text_size(rems(1.30))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text)
-                                    .child(profile.label),
+                                    .child(profile.label.clone()),
                             )
                             .child(self.pill(
                                 if profile.builtin { "Built-in" } else { "Custom" },
@@ -3260,46 +3831,20 @@ impl AnvilScribeApp {
                     )
                     .child(
                         div()
-                            .text_size(rems(0.84))
-                            .text_color(t.muted)
-                            .child(profile.description),
-                    )
-                    // Inline per-profile default model dropdown (works on BOTH built-in & custom!)
-                    .child(self.render_profile_card_target_picker(
-                        &p_id,
-                        profile.default_target.as_deref(),
-                        &target_label,
-                        cx,
-                    ))
-                    .when(expanded, |card| {
-                        card.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(t.border)
-                                .bg(t.surface)
-                                .font_family(mono_font_family())
-                                .text_size(rems(0.74))
-                                .text_color(t.text)
-                                .child(profile.prompt),
-                        )
-                    })
-                    .child(
-                        div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap(px(6.0))
                             .child(self.button(
                                 format!("btn-use-prof-{use_id}"),
-                                if active { "Selected" } else { "Use in Compose" },
-                                None,
-                                if active {
-                                    ButtonKind::Primary
+                                if is_compose_active {
+                                    "Active in Compose"
                                 } else {
-                                    ButtonKind::Default
+                                    "Use in Compose"
                                 },
+                                None,
+                                None,
+                                ButtonKind::Primary,
                                 true,
                                 false,
                                 move |this, _, _, cx| {
@@ -3310,189 +3855,231 @@ impl AnvilScribeApp {
                                 cx,
                             ))
                             .child(self.button(
-                                format!("btn-inspect-prof-{inspect_id}"),
-                                if expanded { "Hide prompt" } else { "Inspect" },
+                                format!("btn-dup-prof-{dup_id}"),
+                                "Duplicate",
+                                None,
                                 None,
                                 ButtonKind::Default,
                                 true,
                                 false,
                                 move |this, _, _, cx| {
-                                    if this.expanded_profile_id.as_deref()
-                                        == Some(inspect_id.as_str())
-                                    {
-                                        this.expanded_profile_id = None;
-                                    } else {
-                                        this.expanded_profile_id = Some(inspect_id.clone());
+                                    if let Ok(dup) = this.workspace.duplicate_profile(&dup_id) {
+                                        this.selected_profile_detail_id = dup.id;
                                     }
                                     cx.notify();
                                 },
                                 cx,
                             ))
-                            .child(self.button(
-                                format!("btn-dup-prof-{dup_id}"),
-                                "Duplicate",
-                                None,
-                                ButtonKind::Default,
-                                true,
-                                false,
-                                move |this, _, _, cx| {
-                                    let _ = this.workspace.duplicate_profile(&dup_id);
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
                             .when(!profile.builtin, |row| {
-                                row.child(self.button(
+                                row.child(self.icon_button(
                                     format!("btn-edit-prof-{edit_id}"),
-                                    "Edit",
+                                    Icon::Edit,
+                                    "Edit profile",
                                     None,
                                     ButtonKind::Default,
-                                    true,
                                     false,
-                                    move |this, _, _, cx| {
-                                        this.begin_edit_profile(&edit_id, cx);
-                                    },
+                                    false,
+                                    move |this, _, _, cx| this.begin_edit_profile(&edit_id, cx),
                                     cx,
                                 ))
-                                .child(self.button(
+                                .child(self.icon_button(
                                     format!("btn-del-prof-{del_id}"),
-                                    "Delete",
+                                    Icon::Trash,
+                                    "Delete profile",
                                     None,
                                     ButtonKind::Danger,
-                                    true,
+                                    false,
                                     false,
                                     move |this, _, _, cx| {
                                         let _ = this.workspace.delete_custom_profile(&del_id);
+                                        this.selected_profile_detail_id = "note".to_string();
                                         cx.notify();
                                     },
                                     cx,
                                 ))
                             }),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        div()
-            .id("profiles-scroll-container")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap(px(14.0))
-            .p(px(18.0))
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(t.border)
-            .bg(t.glass)
-            .shadow(t.glass_shadow())
+                    ),
+            )
+            // Description
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .pb(px(10.0))
-                    .border_b_1()
-                    .border_color(t.border)
+                    .text_size(rems(0.92))
+                    .text_color(t.muted)
+                    .child(profile.description.clone()),
+            )
+            // Default model card (editable for BOTH built-in & custom profiles)
+            .child(
+                self.settings_card("Default model", None)
                     .child(
                         div()
-                            .text_size(rems(1.25))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child("Profiles"),
+                            .text_size(rems(0.82))
+                            .text_color(t.muted)
+                            .child("Automatically selected when you pick this profile in Compose or History. You can still override per run."),
                     )
-                    .child(self.button(
-                        "btn-new-profile",
-                        "+ New profile",
-                        None,
-                        ButtonKind::Primary,
-                        false,
-                        false,
-                        |this, _, _, cx| this.begin_create_profile(cx),
+                    .child(self.render_profile_detail_target_picker(
+                        &pid,
+                        profile.default_target.as_deref(),
+                        &target_label,
                         cx,
                     )),
             )
-            .when_some(self.workspace.last_error.clone(), |d, err| {
-                d.child(
-                    div()
-                        .text_size(rems(0.84))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.warn)
-                        .child(format!("\u{26a0} {err}")),
-                )
-            })
-            .when(show_form, |d| {
-                let creating = self.creating_profile;
-                let form_target_label =
-                    self.target_display_label(self.profile_form_default_target.as_deref());
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .p(px(14.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(t.border_strong)
-                        .bg(t.bg)
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(2)
-                                .gap(px(10.0))
-                                .child(self.form_field(
-                                    "Profile name",
-                                    self.profile_label_input.clone(),
-                                ))
-                                .child(self.form_field(
-                                    "Short description",
-                                    self.profile_desc_input.clone(),
-                                )),
-                        )
-                        .child(self.render_profile_form_target_picker(&form_target_label, cx))
-                        .child(self.form_field(
-                            "Rewrite instructions",
-                            self.profile_prompt_input.clone(),
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.0))
-                                .child(self.button(
-                                    "btn-save-profile",
-                                    if creating { "Save profile" } else { "Update profile" },
-                                    None,
-                                    ButtonKind::Primary,
-                                    false,
-                                    false,
-                                    |this, _, _, cx| this.submit_profile_form(cx),
-                                    cx,
-                                ))
-                                .child(self.button(
-                                    "btn-cancel-profile",
-                                    "Cancel",
-                                    None,
-                                    ButtonKind::Default,
-                                    false,
-                                    false,
-                                    |this, _, _, cx| {
-                                        this.workspace.clear_error();
-                                        this.creating_profile = false;
-                                        this.editing_profile_id = None;
-                                        cx.notify();
-                                    },
-                                    cx,
-                                )),
-                        ),
-                )
-            })
-            .child(div().grid().grid_cols(2).gap(px(12.0)).children(cards))
+            // Read-only Prompt card with Copy icon button
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.bg)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family(mono_font_family())
+                                            .text_size(rems(0.72))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.brand_text)
+                                            .child("REWRITE PROMPT"),
+                                    )
+                                    .when(profile.builtin, |row| {
+                                        row.child(self.pill("Read-only", PillTone::Neutral))
+                                    }),
+                            )
+                            .child(self.icon_button(
+                                format!("btn-copy-prompt-{pid}"),
+                                if self.is_copied_flash(&prompt_flash_key) {
+                                    Icon::Check
+                                } else {
+                                    Icon::Copy
+                                },
+                                "Copy prompt",
+                                None,
+                                ButtonKind::Subtle,
+                                self.is_copied_flash(&prompt_flash_key),
+                                false,
+                                move |this, _, _, cx| {
+                                    this.copy_text_to_clipboard(prompt_for_copy.clone(), cx);
+                                    this.flash_copied(prompt_flash_key_cb.clone(), cx);
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.surface)
+                            .font_family(mono_font_family())
+                            .text_size(rems(0.80))
+                            .line_height(rems(1.45))
+                            .text_color(t.text)
+                            .child(profile.prompt.clone()),
+                    ),
+            )
     }
 
-    fn render_profile_card_target_picker(
+    fn render_profile_editor_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme();
+        let creating = self.creating_profile;
+        let form_target_label =
+            self.target_display_label(self.profile_form_default_target.as_deref());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .text_size(rems(1.25))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(if creating {
+                        "New profile"
+                    } else {
+                        "Edit profile"
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.bg)
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(10.0))
+                            .child(self.form_field(
+                                "Profile name",
+                                self.profile_label_input.clone(),
+                            ))
+                            .child(self.form_field(
+                                "Short description",
+                                self.profile_desc_input.clone(),
+                            )),
+                    )
+                    .child(self.render_profile_form_target_picker(&form_target_label, cx))
+                    .child(self.form_field(
+                        "Rewrite instructions",
+                        self.profile_prompt_input.clone(),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(self.button(
+                                "btn-save-profile",
+                                if creating { "Save profile" } else { "Update profile" },
+                                None,
+                                None,
+                                ButtonKind::Primary,
+                                false,
+                                false,
+                                |this, _, _, cx| this.submit_profile_form(cx),
+                                cx,
+                            ))
+                            .child(self.button(
+                                "btn-cancel-profile",
+                                "Cancel",
+                                None,
+                                None,
+                                ButtonKind::Default,
+                                false,
+                                false,
+                                |this, _, _, cx| {
+                                    this.workspace.clear_error();
+                                    this.creating_profile = false;
+                                    this.editing_profile_id = None;
+                                    cx.notify();
+                                },
+                                cx,
+                            )),
+                    ),
+            )
+    }
+
+    fn render_profile_detail_target_picker(
         &self,
         profile_id: &str,
         current_target: Option<&str>,
@@ -3500,127 +4087,108 @@ impl AnvilScribeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme();
-        let is_open =
-            matches!(&self.open_menu, OpenMenu::ProfileCardTarget(id) if id == profile_id);
-        let pid_trig = profile_id.to_string();
+        let is_open = self.open_menu == OpenMenu::ProfileDetailTarget;
         let all_targets = self.workspace.all_targets();
         let app_default_label = format!("App default ({})", self.workspace.default_target().model);
 
         div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
+            .relative()
+            .w(px(280.0))
             .child(
                 div()
-                    .text_size(rems(0.75))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.muted)
-                    .whitespace_nowrap()
-                    .child("Default model"),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
+                    .id("prof-detail-tg-trig")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if is_open { t.link } else { t.border_strong })
+                    .bg(t.surface)
+                    .text_color(t.text)
+                    .text_size(rems(0.84))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(t.link))
                     .child(
                         div()
-                            .id(SharedString::from(format!("prof-card-tg-{profile_id}")))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(if is_open { t.link } else { t.border })
-                            .bg(t.surface)
-                            .text_color(t.text)
-                            .text_size(rems(0.76))
-                            .cursor_pointer()
-                            .hover(move |s| s.border_color(t.link))
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(label.to_string()),
-                            )
-                            .child(div().text_color(t.muted).text_size(rems(0.70)).child("\u{25be}"))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_menu = match &this.open_menu {
-                                    OpenMenu::ProfileCardTarget(id) if id == &pid_trig => {
-                                        OpenMenu::None
-                                    }
-                                    _ => OpenMenu::ProfileCardTarget(pid_trig.clone()),
-                                };
-                                cx.notify();
-                            })),
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(label.to_string()),
                     )
-                    .when(is_open, |d| {
-                        let pid_default = profile_id.to_string();
-                        let mut menu = div()
-                            .id(SharedString::from(format!("prof-card-tg-menu-{profile_id}")))
-                            .occlude()
-                            .flex()
-                            .flex_col()
-                            .w(px(230.0))
-                            .max_h(px(260.0))
-                            .overflow_y_scroll()
-                            .p(px(5.0))
-                            .gap(px(2.0))
-                            .rounded(px(10.0))
-                            .border_1()
-                            .border_color(t.border_strong)
-                            .bg(t.popover_bg)
-                            .shadow(t.popover_shadow());
-
-                        menu = menu.child(self.dropdown_option(
-                            format!("prof-card-tg-opt-{profile_id}-default"),
-                            app_default_label,
-                            current_target.is_none(),
-                            move |this, cx| {
-                                let _ = this
-                                    .workspace
-                                    .set_profile_default_target(&pid_default, None);
-                                this.open_menu = OpenMenu::None;
-                                cx.notify();
-                            },
-                            cx,
-                        ));
-
-                        for tg in all_targets {
-                            let pid_opt = profile_id.to_string();
-                            let tid = tg.id.clone();
-                            let active = current_target == Some(tid.as_str());
-                            menu = menu.child(self.dropdown_option(
-                                format!("prof-card-tg-opt-{profile_id}-{}", tg.id),
-                                format!("{} ({})", tg.label, tg.model),
-                                active,
-                                move |this, cx| {
-                                    let _ = this
-                                        .workspace
-                                        .set_profile_default_target(&pid_opt, Some(tid.clone()));
-                                    this.open_menu = OpenMenu::None;
-                                    cx.notify();
-                                },
-                                cx,
-                            ));
-                        }
-
-                        d.child(deferred(
-                            anchored()
-                                .anchor(Corner::TopLeft)
-                                .offset(point(px(0.0), px(4.0)))
-                                .snap_to_window()
-                                .child(menu),
-                        ))
-                    }),
+                    .child(div().text_color(t.muted).text_size(rems(0.72)).child("\u{25be}"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_menu = if this.open_menu == OpenMenu::ProfileDetailTarget {
+                            OpenMenu::None
+                        } else {
+                            OpenMenu::ProfileDetailTarget
+                        };
+                        cx.notify();
+                    })),
             )
+            .when(is_open, |d| {
+                let pid_default = profile_id.to_string();
+                let mut menu = div()
+                    .id("prof-detail-tg-menu")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .w(px(280.0))
+                    .max_h(px(260.0))
+                    .overflow_y_scroll()
+                    .p(px(5.0))
+                    .gap(px(2.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.popover_bg)
+                    .shadow(t.popover_shadow());
+
+                menu = menu.child(self.dropdown_option(
+                    "prof-detail-tg-opt-default",
+                    app_default_label,
+                    current_target.is_none(),
+                    move |this, cx| {
+                        let _ = this
+                            .workspace
+                            .set_profile_default_target(&pid_default, None);
+                        this.open_menu = OpenMenu::None;
+                        cx.notify();
+                    },
+                    cx,
+                ));
+
+                for tg in all_targets {
+                    let pid_opt = profile_id.to_string();
+                    let tid = tg.id.clone();
+                    let active = current_target == Some(tid.as_str());
+                    menu = menu.child(self.dropdown_option(
+                        format!("prof-detail-tg-opt-{}", tg.id),
+                        format!("{} ({})", tg.label, tg.model),
+                        active,
+                        move |this, cx| {
+                            let _ = this
+                                .workspace
+                                .set_profile_default_target(&pid_opt, Some(tid.clone()));
+                            this.open_menu = OpenMenu::None;
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+                }
+
+                d.child(deferred(
+                    anchored()
+                        .anchor(Corner::TopLeft)
+                        .offset(point(px(0.0), px(4.0)))
+                        .snap_to_window()
+                        .child(menu),
+                ))
+            })
     }
 
     fn render_profile_form_target_picker(
@@ -3736,23 +4304,25 @@ impl AnvilScribeApp {
     }
 
     // -----------------------------------------------------------------------
-    // Two-Pane macOS / Antigravity Settings View (General | Models | Display | About)
+    // Two-Pane macOS / Antigravity Settings View with Crisp Vector Icons
 
     fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
 
         let sidebar_item = |id: &'static str,
+                            glyph: Icon,
                             label: &'static str,
                             section: SettingsSection,
                             cx: &mut Context<Self>| {
             let selected = self.settings_section == section;
+            let icon_color = if selected { t.brand_text } else { t.muted };
             div()
                 .id(id)
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .px(px(11.0))
+                .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(8.0))
                 .border_1()
@@ -3786,6 +4356,7 @@ impl AnvilScribeApp {
                             gpui::transparent_black()
                         }),
                 )
+                .child(icon(glyph, 14.5, icon_color))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_menu = OpenMenu::None;
@@ -3814,13 +4385,12 @@ impl AnvilScribeApp {
             .border_color(t.border)
             .bg(t.glass)
             .shadow(t.glass_shadow())
-            // Left Sidebar (~192px)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .justify_between()
-                    .w(px(192.0))
+                    .w(px(196.0))
                     .flex_shrink_0()
                     .p(px(14.0))
                     .border_r_1()
@@ -3843,24 +4413,28 @@ impl AnvilScribeApp {
                             )
                             .child(sidebar_item(
                                 "settings-nav-general",
+                                Icon::Sliders,
                                 "General",
                                 SettingsSection::General,
                                 cx,
                             ))
                             .child(sidebar_item(
                                 "settings-nav-models",
+                                Icon::Cpu,
                                 "Models",
                                 SettingsSection::Models,
                                 cx,
                             ))
                             .child(sidebar_item(
                                 "settings-nav-display",
+                                Icon::Sun,
                                 "Display",
                                 SettingsSection::Display,
                                 cx,
                             ))
                             .child(sidebar_item(
                                 "settings-nav-about",
+                                Icon::Info,
                                 "About",
                                 SettingsSection::About,
                                 cx,
@@ -3871,6 +4445,7 @@ impl AnvilScribeApp {
                             self.button(
                                 "btn-settings-done",
                                 "Back to Compose",
+                                None,
                                 None,
                                 ButtonKind::Default,
                                 true,
@@ -3884,7 +4459,6 @@ impl AnvilScribeApp {
                         ),
                     ),
             )
-            // Right Detail Panel
             .child(
                 div()
                     .id("settings-detail-scroll")
@@ -3971,7 +4545,6 @@ impl AnvilScribeApp {
                     .text_color(t.text)
                     .child("General"),
             )
-            // Connection mode & Anvil Scribe server URL
             .child(
                 self.settings_card(
                     "Anvil Scribe server",
@@ -4004,6 +4577,7 @@ impl AnvilScribeApp {
                             "btn-mode-offline",
                             "Offline synthetic fixture",
                             None,
+                            None,
                             if self.draft_conn_mode == ConnectionMode::Offline {
                                 ButtonKind::Primary
                             } else {
@@ -4020,6 +4594,7 @@ impl AnvilScribeApp {
                         .child(self.button(
                             "btn-mode-scribe",
                             "Anvil Scribe server",
+                            None,
                             None,
                             if self.draft_conn_mode == ConnectionMode::Scribe {
                                 ButtonKind::Primary
@@ -4041,6 +4616,7 @@ impl AnvilScribeApp {
                         "btn-save-endpoint",
                         "Save endpoint",
                         None,
+                        None,
                         ButtonKind::Primary,
                         true,
                         false,
@@ -4055,10 +4631,12 @@ impl AnvilScribeApp {
                     )),
                 ),
             )
-            // Keyboard shortcuts reference
             .child(
                 self.settings_card("Keyboard shortcuts", None)
-                    .child(shortcut_row("\u{2318}\u{21b5} / Ctrl+\u{21b5}", "Rewrite in Compose"))
+                    .child(shortcut_row(
+                        "\u{2318}\u{21b5} / Ctrl+\u{21b5}",
+                        "Rewrite in Compose",
+                    ))
                     .child(shortcut_row(
                         "\u{2318}\u{21e7}C / Ctrl+Shift+C",
                         "Copy active Notebook page",
@@ -4147,6 +4725,7 @@ impl AnvilScribeApp {
                                     "Set as default"
                                 },
                                 None,
+                                None,
                                 if is_default {
                                     ButtonKind::Primary
                                 } else {
@@ -4161,12 +4740,13 @@ impl AnvilScribeApp {
                                 cx,
                             ))
                             .when(!target.builtin, |row| {
-                                row.child(self.button(
+                                row.child(self.icon_button(
                                     format!("btn-del-target-{del_id}"),
-                                    "Delete",
+                                    Icon::Trash,
+                                    "Delete custom model",
                                     None,
                                     ButtonKind::Danger,
-                                    true,
+                                    false,
                                     false,
                                     move |this, _, _, cx| {
                                         let _ = this.workspace.delete_custom_target(&del_id);
@@ -4199,7 +4779,8 @@ impl AnvilScribeApp {
                     )
                     .child(self.button(
                         "btn-add-model",
-                        "+ Add model",
+                        "Add model",
+                        Some(Icon::Plus),
                         None,
                         ButtonKind::Primary,
                         true,
@@ -4208,7 +4789,6 @@ impl AnvilScribeApp {
                         cx,
                     )),
             )
-            // App Default summary card
             .child(
                 self.settings_card(
                     "Default model",
@@ -4224,7 +4804,6 @@ impl AnvilScribeApp {
                         .child("Used by Freeform and any profile without its own default model. Configure per-profile defaults in the Profiles tab."),
                 ),
             )
-            // Add custom model inline form (with non-secret credential_ref validation)
             .when(self.adding_model, |col| {
                 col.child(
                     self.settings_card("Add custom model", None)
@@ -4269,6 +4848,7 @@ impl AnvilScribeApp {
                                     "btn-save-model",
                                     "Save model",
                                     None,
+                                    None,
                                     ButtonKind::Primary,
                                     true,
                                     false,
@@ -4278,6 +4858,7 @@ impl AnvilScribeApp {
                                 .child(self.button(
                                     "btn-cancel-model",
                                     "Cancel",
+                                    None,
                                     None,
                                     ButtonKind::Default,
                                     true,
@@ -4292,7 +4873,6 @@ impl AnvilScribeApp {
                         ),
                 )
             })
-            // Target catalog
             .child(
                 self.settings_card("Available targets", None)
                     .child(div().grid().grid_cols(2).gap(px(10.0)).children(target_cards)),
@@ -4316,7 +4896,6 @@ impl AnvilScribeApp {
                     .text_color(t.text)
                     .child("Display"),
             )
-            // Theme switcher
             .child(
                 self.settings_card(
                     "Theme",
@@ -4343,6 +4922,7 @@ impl AnvilScribeApp {
                             "btn-theme-dark",
                             "Dark",
                             None,
+                            None,
                             if self.theme_mode == ThemeMode::Dark {
                                 ButtonKind::Primary
                             } else {
@@ -4357,6 +4937,7 @@ impl AnvilScribeApp {
                             "btn-theme-light",
                             "Light",
                             None,
+                            None,
                             if self.theme_mode == ThemeMode::Light {
                                 ButtonKind::Primary
                             } else {
@@ -4369,7 +4950,6 @@ impl AnvilScribeApp {
                         )),
                 ),
             )
-            // Text scale
             .child(
                 self.settings_card(
                     "Text scale",
@@ -4390,6 +4970,7 @@ impl AnvilScribeApp {
                             "btn-text-dec",
                             "A\u{2212}",
                             None,
+                            None,
                             ButtonKind::Default,
                             false,
                             at_smallest,
@@ -4404,6 +4985,7 @@ impl AnvilScribeApp {
                             "btn-text-inc",
                             "A+",
                             None,
+                            None,
                             ButtonKind::Default,
                             false,
                             at_largest,
@@ -4416,7 +4998,6 @@ impl AnvilScribeApp {
                         )),
                 ),
             )
-            // Notebook ruled-lines toggle
             .child(
                 self.settings_card(
                     "Notebook paper",
@@ -4448,6 +5029,7 @@ impl AnvilScribeApp {
                             "btn-ruled-on",
                             "Ruled paper",
                             None,
+                            None,
                             if self.ruled_paper {
                                 ButtonKind::Primary
                             } else {
@@ -4464,6 +5046,7 @@ impl AnvilScribeApp {
                         .child(self.button(
                             "btn-ruled-off",
                             "Plain paper",
+                            None,
                             None,
                             if !self.ruled_paper {
                                 ButtonKind::Primary

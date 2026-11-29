@@ -81,6 +81,7 @@ pub struct TextInput {
     min_lines: usize,
     font_size_rems: f32,
     theme: Theme,
+    border_override: Option<Hsla>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -112,6 +113,7 @@ impl TextInput {
             min_lines: min_lines.max(1),
             font_size_rems,
             theme,
+            border_override: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -130,6 +132,13 @@ impl TextInput {
 
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    pub fn set_border_override(&mut self, color: Option<Hsla>, cx: &mut Context<Self>) {
+        if self.border_override != color {
+            self.border_override = color;
+            cx.notify();
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -636,11 +645,11 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let is_focused = self.focus_handle.is_focused(window);
-        let border_color = if is_focused {
+        let border_color = self.border_override.unwrap_or(if is_focused {
             t.link
         } else {
             t.border_strong
-        };
+        });
         let font_px = window.rem_size() * self.font_size_rems;
         let line_h = font_px * 1.48;
         let min_h = line_h * (self.min_lines as f32) + px(16.0);
