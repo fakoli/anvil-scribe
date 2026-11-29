@@ -12,7 +12,7 @@
 //! - Master–Detail **Profiles** view (slim left list + focused right detail/editor pane).
 //! - Two-pane macOS / Antigravity **Settings** (`General`, `Models`, `Display`, `About`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,25 +35,63 @@ use crate::keychain;
 use crate::scribe_client::{
     RemoteJobStatus, ScribeClient, ScribeError, origin_wire_str, validate_server_url,
 };
+use crate::settings_store::{self, PersistedCustomTarget, PersistedSettings};
 use crate::share::{ShareOutcome, share_text};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{Theme, ThemeMode};
 
 actions!(
     anvil_scribe,
-    [RewriteAction, CopyPageAction, DismissOverlay, Quit]
+    [
+        OpenAbout,
+        OpenSettings,
+        QuitApp,
+        NewMemoAction,
+        ToggleRecordAction,
+        ImportAudioAction,
+        RewriteAction,
+        CopyActivePage,
+        SwitchCompose,
+        SwitchHistory,
+        SwitchProfiles,
+        ToggleThemeAction,
+        ZoomInAction,
+        ZoomOutAction,
+        ZoomResetAction,
+        DismissOverlay,
+    ]
 );
 
-/// Registers global studio keyboard shortcuts (`⌘↵` / `Ctrl+↵`, `⌘⇧C` / `Ctrl+Shift+C`, `Esc`, `⌘Q`).
+/// Registers global studio keyboard shortcuts across macOS (`⌘`) and Linux/Windows (`Ctrl`).
 pub fn bind_studio_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("cmd-n", NewMemoAction, None),
+        KeyBinding::new("ctrl-n", NewMemoAction, None),
+        KeyBinding::new("cmd-r", ToggleRecordAction, None),
+        KeyBinding::new("ctrl-r", ToggleRecordAction, None),
+        KeyBinding::new("cmd-i", ImportAudioAction, None),
+        KeyBinding::new("ctrl-i", ImportAudioAction, None),
         KeyBinding::new("cmd-enter", RewriteAction, None),
         KeyBinding::new("ctrl-enter", RewriteAction, None),
-        KeyBinding::new("cmd-shift-c", CopyPageAction, None),
-        KeyBinding::new("ctrl-shift-c", CopyPageAction, None),
+        KeyBinding::new("cmd-shift-c", CopyActivePage, None),
+        KeyBinding::new("ctrl-shift-c", CopyActivePage, None),
+        KeyBinding::new("cmd-1", SwitchCompose, None),
+        KeyBinding::new("ctrl-1", SwitchCompose, None),
+        KeyBinding::new("cmd-2", SwitchHistory, None),
+        KeyBinding::new("ctrl-2", SwitchHistory, None),
+        KeyBinding::new("cmd-3", SwitchProfiles, None),
+        KeyBinding::new("ctrl-3", SwitchProfiles, None),
+        KeyBinding::new("cmd-=", ZoomInAction, None),
+        KeyBinding::new("ctrl-=", ZoomInAction, None),
+        KeyBinding::new("cmd--", ZoomOutAction, None),
+        KeyBinding::new("ctrl--", ZoomOutAction, None),
+        KeyBinding::new("cmd-0", ZoomResetAction, None),
+        KeyBinding::new("ctrl-0", ZoomResetAction, None),
         KeyBinding::new("escape", DismissOverlay, None),
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("ctrl-q", Quit, None),
     ]);
 }
 
@@ -240,6 +278,7 @@ pub struct AnvilScribeApp {
 
     // Settings view state & form inputs
     draft_conn_mode: ConnectionMode,
+    auto_connect_on_launch: bool,
     server_url_input: Entity<TextInput>,
     server_auth_ref_input: Entity<TextInput>,
     keychain_panel_open: bool,
@@ -264,9 +303,35 @@ impl Focusable for AnvilScribeApp {
 
 impl AnvilScribeApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let theme_mode = ThemeMode::Dark;
+        let persisted = settings_store::load_default();
+        let theme_mode = if persisted.theme_mode.eq_ignore_ascii_case("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        let scale_index = persisted
+            .scale_index
+            .min(TEXT_SCALES.len().saturating_sub(1));
+        let ruled_paper = persisted.ruled_paper;
+        let auto_connect_on_launch = persisted.auto_connect_on_launch;
+        let saved_server_url = persisted.server_url.clone();
+        let saved_auth_ref = persisted.server_auth_ref.clone();
+
         let theme = Theme::for_mode(theme_mode);
-        let workspace = WorkspaceState::new(unix_now_ms());
+        let mut workspace = WorkspaceState::new(unix_now_ms());
+        workspace.settings.server_url = saved_server_url.clone();
+        workspace.settings.server_auth_ref = saved_auth_ref.clone();
+        workspace.settings.custom_targets = persisted
+            .custom_targets
+            .into_iter()
+            .map(PersistedCustomTarget::into_model_target)
+            .collect();
+        for (prof_id, target_id) in persisted.builtin_default_targets {
+            workspace.builtin_default_targets.insert(prof_id, target_id);
+        }
+        workspace.select_default_target(&persisted.default_target_id);
+        let active_prof = workspace.active_memo().selected_profile_id.clone();
+        workspace.compose_target_id = workspace.effective_target_for_profile(&active_prof).id;
 
         let transcript_input = cx.new(|cx| {
             TextInput::new(
@@ -463,9 +528,17 @@ impl AnvilScribeApp {
             },
         ));
 
+        if !saved_server_url.is_empty() {
+            server_url_input.update(cx, |ti, cx| ti.set_text(saved_server_url, cx));
+        }
+        if !saved_auth_ref.is_empty() {
+            server_auth_ref_input.update(cx, |ti, cx| ti.set_text(saved_auth_ref, cx));
+        }
+
         Self {
             focus_handle: cx.focus_handle(),
             draft_conn_mode: workspace.settings.connection_mode,
+            auto_connect_on_launch,
             workspace,
             remote_client: None,
             remote_session_gen: 0,
@@ -474,8 +547,8 @@ impl AnvilScribeApp {
             active_tab: WorkspaceTab::Compose,
             settings_section: SettingsSection::General,
             theme_mode,
-            scale_index: DEFAULT_SCALE_INDEX,
-            ruled_paper: true,
+            scale_index,
+            ruled_paper,
             open_menu: OpenMenu::None,
             recording_session_gen: 0,
             live_mic: None,
@@ -515,6 +588,75 @@ impl AnvilScribeApp {
 
     pub fn focus_transcript(&self, window: &mut Window, cx: &App) {
         window.focus(&self.transcript_input.focus_handle(cx));
+    }
+
+    /// Applies loaded persisted window scale and optional auto-connect after window creation.
+    ///
+    /// Stays strictly offline on launch unless `auto_connect_on_launch` was explicitly enabled
+    /// by the user and a valid server URL is saved.
+    pub fn apply_initial_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scale_index != DEFAULT_SCALE_INDEX {
+            window.set_rem_size(px(16.0 * TEXT_SCALES[self.scale_index]));
+        }
+        if self.auto_connect_on_launch && !self.workspace.settings.server_url.is_empty() {
+            self.connect_or_sync_remote(cx);
+        }
+    }
+
+    fn snapshot_persisted_settings(&self, cx: &App) -> PersistedSettings {
+        let raw_url = self.server_url_input.read(cx).text().trim();
+        let server_url = if raw_url.is_empty() {
+            String::new()
+        } else if let Ok(parsed) = validate_server_url(raw_url) {
+            parsed.as_str().to_string()
+        } else {
+            self.workspace.settings.server_url.clone()
+        };
+
+        let raw_auth_ref = self.server_auth_ref_input.read(cx).text().trim();
+        let server_auth_ref = if raw_auth_ref.is_empty() {
+            String::new()
+        } else if let Ok(valid) = validate_credential_ref(raw_auth_ref) {
+            valid
+        } else {
+            self.workspace.settings.server_auth_ref.clone()
+        };
+
+        let builtin_default_targets: BTreeMap<String, String> = self
+            .workspace
+            .builtin_default_targets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let custom_targets: Vec<PersistedCustomTarget> = self
+            .workspace
+            .settings
+            .custom_targets
+            .iter()
+            .map(PersistedCustomTarget::from)
+            .collect();
+
+        PersistedSettings {
+            schema_version: settings_store::SETTINGS_SCHEMA_VERSION,
+            server_url,
+            server_auth_ref,
+            auto_connect_on_launch: self.auto_connect_on_launch,
+            theme_mode: match self.theme_mode {
+                ThemeMode::Dark => "dark".to_string(),
+                ThemeMode::Light => "light".to_string(),
+            },
+            scale_index: self.scale_index,
+            ruled_paper: self.ruled_paper,
+            default_target_id: self.workspace.settings.default_target_id.clone(),
+            builtin_default_targets,
+            custom_targets,
+        }
+    }
+
+    fn persist_settings(&self, cx: &App) {
+        let snapshot = self.snapshot_persisted_settings(cx);
+        let _ = settings_store::save_default(&snapshot);
     }
 
     fn theme(&self) -> Theme {
@@ -570,6 +712,7 @@ impl AnvilScribeApp {
         }
         self.theme_mode = mode;
         self.sync_theme_to_inputs(cx);
+        self.persist_settings(cx);
         cx.notify();
     }
 
@@ -577,6 +720,7 @@ impl AnvilScribeApp {
         let clamped = next_index.min(TEXT_SCALES.len() - 1);
         self.scale_index = clamped;
         window.set_rem_size(px(16.0 * TEXT_SCALES[clamped]));
+        self.persist_settings(cx);
         cx.notify();
     }
 
@@ -1085,6 +1229,7 @@ impl AnvilScribeApp {
                             this.server_auth_ref_input
                                 .update(cx, |ti, cx| ti.set_text(valid_ref.clone(), cx));
                             let _ = this.workspace.set_server_auth_ref(&valid_ref);
+                            this.persist_settings(cx);
                         }
                         this.keychain_feedback = Some((
                             StatusTone::Success,
@@ -1225,6 +1370,7 @@ impl AnvilScribeApp {
         };
 
         let normalized_url = validated_url.as_str().to_string();
+        self.persist_settings(cx);
         self.workspace.set_connection_connecting(normalized_url.clone());
         self.draft_conn_mode = ConnectionMode::Scribe;
         cx.notify();
@@ -1304,6 +1450,7 @@ impl AnvilScribeApp {
                             memos,
                             unix_now_ms(),
                         );
+                        this.persist_settings(cx);
                         this.sync_active_memo_to_inputs(cx);
                     }
                     Err(err) => {
@@ -1832,6 +1979,7 @@ impl AnvilScribeApp {
             .set_profile_default_target(profile_id, target_id.clone())
             .is_ok()
         {
+            self.persist_settings(cx);
             if let Some((client, session_gen)) = self.active_remote_client() {
                 let pid = profile_id.to_string();
                 cx.spawn(async move |weak, cx| {
@@ -1952,21 +2100,167 @@ impl AnvilScribeApp {
         self.flash_copied("notebook-page", cx);
     }
 
+    fn on_open_about(&mut self, _: &OpenAbout, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = OpenMenu::None;
+        self.close_keychain_panel(cx);
+        self.active_tab = WorkspaceTab::Settings;
+        self.settings_section = SettingsSection::About;
+        cx.notify();
+    }
+
+    fn on_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = OpenMenu::None;
+        self.active_tab = WorkspaceTab::Settings;
+        cx.notify();
+    }
+
+    fn on_new_memo_action(
+        &mut self,
+        _: &NewMemoAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.workspace_locked() {
+            return;
+        }
+        self.open_menu = OpenMenu::None;
+        if self.active_tab == WorkspaceTab::Settings {
+            self.close_keychain_panel(cx);
+        }
+        self.active_tab = WorkspaceTab::Compose;
+        self.pending_send_confirm = None;
+        self.workspace.clear_compose(unix_now_ms());
+        self.sync_active_memo_to_inputs(cx);
+        self.page_feedback = None;
+        self.focus_transcript(window, cx);
+        cx.notify();
+    }
+
+    fn on_toggle_record_action(
+        &mut self,
+        _: &ToggleRecordAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = OpenMenu::None;
+        if self.workspace.is_recording() {
+            self.stop_live_recording(cx);
+        } else if !self.workspace.workspace_locked() {
+            if self.active_tab == WorkspaceTab::Settings {
+                self.close_keychain_panel(cx);
+            }
+            self.active_tab = WorkspaceTab::Compose;
+            self.start_live_recording(cx);
+        }
+    }
+
+    fn on_import_audio_action(
+        &mut self,
+        _: &ImportAudioAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.workspace_locked() {
+            return;
+        }
+        if self.active_tab == WorkspaceTab::Settings {
+            self.close_keychain_panel(cx);
+        }
+        self.active_tab = WorkspaceTab::Compose;
+        self.trigger_audio_import(cx);
+    }
+
     fn on_rewrite_action(&mut self, _: &RewriteAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == WorkspaceTab::Compose && self.workspace.rewrite_blocker().is_none() {
             self.trigger_rewrite(window, cx);
         }
     }
 
-    fn on_copy_page_action(
+    fn on_copy_active_page(
         &mut self,
-        _: &CopyPageAction,
+        _: &CopyActivePage,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.active_tab == WorkspaceTab::Compose {
             self.copy_active_notebook_page(cx);
         }
+    }
+
+    fn switch_tab(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        self.open_menu = OpenMenu::None;
+        if self.active_tab == WorkspaceTab::Settings && tab != WorkspaceTab::Settings {
+            self.close_keychain_panel(cx);
+        }
+        self.active_tab = tab;
+        cx.notify();
+    }
+
+    fn on_switch_compose(
+        &mut self,
+        _: &SwitchCompose,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(WorkspaceTab::Compose, cx);
+    }
+
+    fn on_switch_history(
+        &mut self,
+        _: &SwitchHistory,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(WorkspaceTab::History, cx);
+    }
+
+    fn on_switch_profiles(
+        &mut self,
+        _: &SwitchProfiles,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(WorkspaceTab::Profiles, cx);
+    }
+
+    fn on_toggle_theme_action(
+        &mut self,
+        _: &ToggleThemeAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = match self.theme_mode {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        self.set_theme_mode(next, cx);
+    }
+
+    fn on_zoom_in_action(&mut self, _: &ZoomInAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_text_scale(self.scale_index.saturating_add(1), window, cx);
+    }
+
+    fn on_zoom_out_action(
+        &mut self,
+        _: &ZoomOutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_text_scale(self.scale_index.saturating_sub(1), window, cx);
+    }
+
+    fn on_zoom_reset_action(
+        &mut self,
+        _: &ZoomResetAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_text_scale(DEFAULT_SCALE_INDEX, window, cx);
     }
 
     fn on_dismiss_overlay(
@@ -2171,6 +2465,7 @@ impl AnvilScribeApp {
             self.adding_model = false;
             self.model_cred_ref_input
                 .update(cx, |i, cx| i.set_text("", cx));
+            self.persist_settings(cx);
         }
         cx.notify();
     }
@@ -6276,6 +6571,62 @@ impl AnvilScribeApp {
                             cx,
                         )),
                 )
+                .child({
+                    let has_valid_server_url =
+                        !self.snapshot_persisted_settings(cx).server_url.is_empty();
+                    let auto_connect_on = self.auto_connect_on_launch && has_valid_server_url;
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .pt(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(rems(0.84))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child("Auto-connect on launch"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(rems(0.75))
+                                        .text_color(t.muted)
+                                        .child(if has_valid_server_url {
+                                            "Off by default. When enabled, reconnects to your saved Scribe server on launch."
+                                        } else {
+                                            "Enter a valid Scribe server URL above before enabling auto-connect on launch."
+                                        }),
+                                ),
+                        )
+                        .child(self.button(
+                            "btn-auto-connect-toggle",
+                            if auto_connect_on { "On" } else { "Off" },
+                            None,
+                            None,
+                            if auto_connect_on {
+                                ButtonKind::Primary
+                            } else {
+                                ButtonKind::Default
+                            },
+                            true,
+                            !(has_valid_server_url || self.auto_connect_on_launch),
+                            |this, _, _, cx| {
+                                this.auto_connect_on_launch = !this.auto_connect_on_launch;
+                                let clean = this.snapshot_persisted_settings(cx).sanitized();
+                                this.auto_connect_on_launch = clean.auto_connect_on_launch;
+                                this.persist_settings(cx);
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                })
                 .when_some(conn.connected_url().map(str::to_string), |card, url| {
                     card.child(
                         div()
@@ -6352,6 +6703,18 @@ impl AnvilScribeApp {
                     .child(shortcut_row(
                         "\u{2318}\u{21e7}C / Ctrl+Shift+C",
                         "Copy active Notebook page",
+                    ))
+                    .child(shortcut_row("\u{2318}N / Ctrl+N", "New memo"))
+                    .child(shortcut_row("\u{2318}R / Ctrl+R", "Record / Stop"))
+                    .child(shortcut_row("\u{2318}I / Ctrl+I", "Import audio file"))
+                    .child(shortcut_row(
+                        "\u{2318}1 / \u{2318}2 / \u{2318}3",
+                        "Switch Compose / History / Profiles",
+                    ))
+                    .child(shortcut_row("\u{2318}, / Ctrl+,", "Open Settings"))
+                    .child(shortcut_row(
+                        "\u{2318}= / \u{2318}- / \u{2318}0",
+                        "Zoom in / out / reset text size",
                     ))
                     .child(shortcut_row("Esc", "Dismiss open dropdown menu"))
                     .child(shortcut_row("\u{2318}Q / Ctrl+Q", "Quit Anvil Scribe")),
@@ -6541,6 +6904,7 @@ impl AnvilScribeApp {
                                 false,
                                 move |this, _, _, cx| {
                                     this.workspace.select_default_target(&use_id);
+                                    this.persist_settings(cx);
                                     cx.notify();
                                 },
                                 cx,
@@ -6570,7 +6934,9 @@ impl AnvilScribeApp {
                                     false,
                                     false,
                                     move |this, _, _, cx| {
-                                        let _ = this.workspace.delete_custom_target(&del_id);
+                                        if this.workspace.delete_custom_target(&del_id).is_ok() {
+                                            this.persist_settings(cx);
+                                        }
                                         cx.notify();
                                     },
                                     cx,
@@ -6883,6 +7249,7 @@ impl AnvilScribeApp {
                             false,
                             |this, _, _, cx| {
                                 this.ruled_paper = true;
+                                this.persist_settings(cx);
                                 cx.notify();
                             },
                             cx,
@@ -6901,6 +7268,7 @@ impl AnvilScribeApp {
                             false,
                             |this, _, _, cx| {
                                 this.ruled_paper = false;
+                                this.persist_settings(cx);
                                 cx.notify();
                             },
                             cx,
@@ -7019,8 +7387,20 @@ impl Render for AnvilScribeApp {
         div()
             .id("anvil-scribe-root")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_open_about))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_new_memo_action))
+            .on_action(cx.listener(Self::on_toggle_record_action))
+            .on_action(cx.listener(Self::on_import_audio_action))
             .on_action(cx.listener(Self::on_rewrite_action))
-            .on_action(cx.listener(Self::on_copy_page_action))
+            .on_action(cx.listener(Self::on_copy_active_page))
+            .on_action(cx.listener(Self::on_switch_compose))
+            .on_action(cx.listener(Self::on_switch_history))
+            .on_action(cx.listener(Self::on_switch_profiles))
+            .on_action(cx.listener(Self::on_toggle_theme_action))
+            .on_action(cx.listener(Self::on_zoom_in_action))
+            .on_action(cx.listener(Self::on_zoom_out_action))
+            .on_action(cx.listener(Self::on_zoom_reset_action))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             .on_mouse_down(
                 MouseButton::Left,
