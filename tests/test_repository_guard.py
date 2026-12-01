@@ -20,6 +20,10 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(findings);self.assertNotIn(token,str(findings))
     def test_binary_rejected(self):
         self.assertTrue(guard.content_issues(b'abc\x00def'))
+        self.assertTrue(guard.content_issues(b'\x89PNG\r\n\x1a\n\x00', 'src/fake.png'))
+    def test_valid_docs_screenshot_allowed(self):
+        self.assertFalse(guard.content_issues(b'\x89PNG\r\n\x1a\n\x00\x00', 'docs/screenshots/compose.png'))
+        self.assertTrue(guard.content_issues(b'not-a-png\x00', 'docs/screenshots/compose.png'))
     def test_placeholder_allowed(self):
         self.assertFalse(guard.content_issues(b'token=<operator-provided-token>'))
     def test_history_skips_local_stash(self):

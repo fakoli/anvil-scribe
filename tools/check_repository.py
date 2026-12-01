@@ -21,11 +21,26 @@ PATTERNS={
     'slack-token': re.compile(rb'xox[abposr]-[A-Za-z0-9-]{10,}'),
     'assigned-secret': re.compile(rb'(?i:api[_-]?key|secret|token|password)["\']?\s*[:=]\s*["\'](?=[^"\'\s]*[0-9])(?=[^"\'\s]*[A-Z])[A-Za-z0-9_/+=]{24,}["\']'),
 }
+PNG_HEADER = b'\x89PNG\r\n\x1a\n'
+MAX_SCREENSHOT_BYTES = 512 * 1024
+
+def is_allowed_screenshot(name, data):
+    p = pathlib.PurePosixPath(name)
+    return (
+        len(p.parts) == 3
+        and p.parts[0] == 'docs'
+        and p.parts[1] == 'screenshots'
+        and p.suffix.lower() == '.png'
+        and data.startswith(PNG_HEADER)
+        and len(data) <= MAX_SCREENSHOT_BYTES
+    )
+
 def path_issues(name):
     p=pathlib.PurePosixPath(name)
     return ['private/generated path'] if (any(x in DENIED_DIRS for x in p.parts) or p.suffix.lower() in DENIED_SUFFIXES or p.name=='.env' or (p.name.startswith('.env.') and not p.name.endswith('.example'))) else []
-def content_issues(data):
-    return (['binary content'] if b'\0' in data else [])+[name for name,pattern in PATTERNS.items() if pattern.search(data)]
+def content_issues(data, name=None):
+    allow_bin = bool(name and is_allowed_screenshot(name, data))
+    return ([] if allow_bin else (['binary content'] if b'\0' in data else []))+[name_ for name_,pattern in PATTERNS.items() if pattern.search(data)]
 def git(*args):
     return subprocess.check_output(['git',*args],env={**os.environ,'GIT_NO_REPLACE_OBJECTS':'1'})
 def main():
@@ -46,11 +61,11 @@ def main():
             p=pathlib.Path(name)
             if p.is_symlink():findings.append((name,'symlink requires manual review'))
             elif p.is_file():
-                for reason in content_issues(p.read_bytes()):findings.append((name,reason))
+                for reason in content_issues(p.read_bytes(), name):findings.append((name,reason))
     for name in paths:
         for reason in path_issues(name):findings.append((name,reason))
     for oid,name in blobs.items():
-        for reason in content_issues(git('cat-file','blob',oid)):findings.append((name,reason))
+        for reason in content_issues(git('cat-file','blob',oid), name):findings.append((name,reason))
     for name,reason in sorted(set(findings)):print(f'{name}: {reason}')
     print(f'Checked {len(paths)} paths, {len(blobs)} historical blobs; {len(set(findings))} findings. Heuristics only; human review still required.')
     return bool(findings)

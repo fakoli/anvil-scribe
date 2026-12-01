@@ -66,23 +66,32 @@ MAX_TERM_CHARS = 48
 # this allowlist first, then the file.
 ALLOWED_ROOT_FILES = {
     '.gitignore', 'AGENTS.md', 'CONTRIBUTING.md', 'Cargo.lock', 'Cargo.toml',
-    'LICENSE', 'PUBLIC_BOUNDARY.md', 'README.md',
+    'LICENSE', 'PUBLIC_BOUNDARY.md', 'README.md', 'SECURITY.md',
 }
 ALLOWED_FILES = {
     'tools/bundle_macos.sh', 'tools/check_public_boundary.py', 'tools/check_repository.py',
-    'tools/install_hooks.sh', 'tests/test_repository_guard.py',
+    'tools/install_hooks.sh', 'tools/test_memomind_config.mjs', 'tools/test_memomind_paging.mjs',
+    'tools/test_memomind_playwright.py', 'tools/capture_screenshots.py',
+    'tests/test_repository_guard.py',
 }
-ALLOWED_PREFIXES = ('src/', 'tests/', '.github/workflows/', '.githooks/')
-# Source and tests hold code only.
+ALLOWED_PREFIXES = (
+    'src/', 'tests/', 'server/', 'memomind/', 'deploy/', 'docs/',
+    '.github/workflows/', '.githooks/',
+)
+# Source, server, plugin, deployment, docs, and tests hold declared public file types only.
 CODE_DIR_SUFFIXES = {
     'src/': ('.rs',),
     'tests/': ('.rs', '.py'),
+    'server/': ('.py', '.toml', '.md'),
+    'memomind/': ('.html', '.css', '.js', '.mjs', '.json', '.md', '.sh'),
+    'deploy/': ('.yml', '.yaml', '.toml', '.example', '.md', 'Dockerfile', 'Caddyfile'),
+    'docs/': ('.md', '.png', '.svg'),
 }
 ANY_LEVEL_DENIED = {'private', 'datasets'}
 SECRET_FILE_NAMES = {'.npmrc', '.netrc', '.pypirc', '.envrc', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519'}
 
-# Generated outputs a file may name although they are not tracked.
-GENERATED = ('target/',)
+# Generated outputs or user-populated third-party SDK artifacts a file may name although not tracked.
+GENERATED = ('target/', 'dist/', 'memomind/vendor/')
 # Bases a reference may be relative to, besides the referring file's folder.
 POINTER_BASES = ('', 'src')
 POINTER_SUFFIXES = ('.md', '.rs', '.py', '.yml', '.yaml', '.sh', '.toml', '.json', '.txt')
