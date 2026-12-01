@@ -93,7 +93,7 @@ SECRET_FILE_NAMES = {'.npmrc', '.netrc', '.pypirc', '.envrc', 'id_rsa', 'id_dsa'
 # Generated outputs or user-populated third-party SDK artifacts a file may name although not tracked.
 GENERATED = ('target/', 'dist/', 'site/', 'memomind/vendor/')
 # Bases a reference may be relative to, besides the referring file's folder.
-POINTER_BASES = ('', 'src')
+POINTER_BASES = ('', 'src', 'docs')
 POINTER_SUFFIXES = ('.md', '.rs', '.py', '.yml', '.yaml', '.sh', '.toml', '.json', '.txt')
 # Generated, or the tools' own fixtures, which name fake paths on purpose.
 POINTER_SKIP = {'Cargo.lock', 'tools/check_public_boundary.py', 'tools/check_repository.py', 'tests/test_repository_guard.py'}
