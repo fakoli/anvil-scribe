@@ -1,0 +1,37 @@
+# Example Anvil Scribe v3 server configuration.
+# Copy to your own host config file and supply tokens via environment variables.
+
+[scribe]
+# Points at the bundled realtime-router service in Docker Compose,
+# or at an existing Anvil Serving router (for example http://127.0.0.1:8000).
+router_url = "http://realtime-router:8000"
+router_key_env = "SCRIBE_ROUTER_TOKEN"
+route = "stt-fast"
+
+# Client authentication: Bearer token (works behind Caddy/nginx/Cloudflare Tunnel)
+# and/or Tailscale identity auth via allowed_logins_env (loopback bind only).
+client_token_env = "SCRIBE_CLIENT_TOKEN"
+
+# Allows MemoMind Studio / local loopback origins AND MemoMind iOS WebView origins.
+allowed_origin_pattern = '(?:http://127\.0\.0\.1:\d{2,5}|memo-plugin://[0-9a-f]{32}\.plugin\.invalid)'
+
+# Inside Docker bridge networking, bind 0.0.0.0 only with Bearer token auth.
+# For bare-metal or tailscale serve deployments, use listen_host = "127.0.0.1"
+# and omit allow_container_bind.
+listen_host = "0.0.0.0"
+allow_container_bind = true
+listen_port = 8790
+
+data_dir = "/var/lib/anvil-scribe"
+
+[scribe.targets.fast]
+label = "Fast"
+detail = "Low-latency local rewrite"
+model = "llm-fast"
+default = true
+
+[scribe.targets.heavy]
+label = "Heavy"
+detail = "Higher-capacity rewrite"
+model = "llm-heavy"
+default = false

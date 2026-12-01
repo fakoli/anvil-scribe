@@ -1,0 +1,12 @@
+{$SCRIBE_DOMAIN} {
+  request_body {
+    max_size 32MB
+  }
+  header {
+    X-Content-Type-Options "nosniff"
+    Referrer-Policy "no-referrer"
+  }
+  reverse_proxy anvil-scribe:8790 {
+    header_up -Tailscale-User-Login
+  }
+}

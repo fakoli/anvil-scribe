@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anvil-scribe-server"
+version = "0.7.0"
+description = "Standalone Anvil Scribe v3 API server and real-time STT/LLM capability router."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+anvil-scribe-server = "anvil_scribe_server.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["anvil_scribe_server*"]

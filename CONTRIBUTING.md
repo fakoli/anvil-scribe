@@ -24,12 +24,14 @@ Commit dates carry your time zone. To leave it out, commit with `TZ=UTC`.
    python3 tools/check_public_boundary.py --tree --staged
    python3 tools/check_repository.py
    python3 -m unittest discover -s tests
+   node --test tools/test_memomind_config.mjs tools/test_memomind_paging.mjs
+   node --check memomind/*.js memomind/setup-sdk.mjs
    ```
    Tests use fictional text and synthetic fixtures only; no live service, microphone or network.
 3. Open a pull request. The `public-boundary` job and the Rust checks must pass; `main` requires `public-boundary`.
 4. Get an independent review of the change, including a check against [PUBLIC_BOUNDARY.md](PUBLIC_BOUNDARY.md). Pull request titles and descriptions are not scanned, so keep private material out of them too.
 
-A new top-level file, tool or file type under `src/` or `tests/` must first be added to the layout allowlist in `tools/check_public_boundary.py`. Land that in its own pull request, then add the file in the next one; `main`'s scanner checks every pull request.
+A new top-level file, tool or file type under `src/`, `server/`, `memomind/`, `deploy/`, `docs/` or `tests/` must first be added to the layout allowlist in `tools/check_public_boundary.py`. Land that in its own pull request, then add the file in the next one; `main`'s scanner checks every pull request.
 
 ## Merge
 

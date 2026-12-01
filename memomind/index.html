@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <!-- Note: <meta http-equiv="Content-Security-Policy"> is intentionally omitted to match
+       official MemoMind audio examples because iOS WKWebView's native audio.openCapture
+       bridge throws WKErrorJavaScriptExceptionOccurred under meta CSP. Defense-in-depth is
+       enforced via strict URL validation, plain-text-only rendering, credentials:'omit',
+       and redirect:'error' on every fetch. -->
+  <title>Anvil Scribe</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="plugin.js"></script>
+</head>
+<body>
+  <main id="app-main">
+    <header class="top">
+      <div>
+        <h1>Anvil Scribe</h1>
+        <p class="sub"><span id="conn-dot" class="dot" data-state="unconfigured" aria-hidden="true"></span><span id="conn-sub">Offline · configure your server</span></p>
+        <p class="sub glasses-sub"><span>Glasses:</span> <b id="glasses-state" data-tone="muted">Checking</b></p>
+      </div>
+      <div class="top-actions">
+        <span id="pill" class="pill" data-state="connecting">Starting</span>
+        <button id="btn-settings" class="icon-btn" type="button" aria-label="Settings" aria-expanded="false" aria-controls="view-settings" title="Settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <nav id="tabs" class="segmented tabs" role="tablist" aria-label="Workspace sections" hidden>
+      <button id="tab-compose" type="button" role="tab" data-tab="compose" aria-controls="view-compose" aria-selected="true" tabindex="0">Compose</button>
+      <button id="tab-history" type="button" role="tab" data-tab="history" aria-controls="view-history" aria-selected="false" tabindex="-1">History <span id="tab-history-count" class="tab-count"></span></button>
+      <button id="tab-profiles" type="button" role="tab" data-tab="profiles" aria-controls="view-profiles" aria-selected="false" tabindex="-1">Profiles <span id="tab-profiles-count" class="tab-count"></span></button>
+    </nav>
+
+    <!-- COMPOSE (Source + Notebook, matching Anvil Scribe desktop studio) -->
+    <section id="view-compose" class="view" role="tabpanel" aria-labelledby="tab-compose">
+      <section id="setup-banner" class="card setup-card" hidden>
+        <h2>Connect your Anvil Scribe server</h2>
+        <p class="setup-copy">Anvil Scribe starts offline by default. Point it at your own Anvil Scribe v3 server in Settings to record, transcribe, and rewrite memos.</p>
+        <div class="row">
+          <button id="btn-open-setup" class="btn-primary" type="button">Configure server</button>
+        </div>
+      </section>
+
+      <!-- SOURCE PANEL -->
+      <section class="card source-card" aria-label="Source">
+        <div class="card-head">
+          <h2>Source</h2>
+          <button id="new-memo" class="btn-ghost" type="button" hidden>New memo</button>
+        </div>
+        <div class="recorder">
+          <button id="record" class="record" type="button" data-state="idle" aria-label="Start recording" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
+            <span class="icon-stop" aria-hidden="true"></span>
+          </button>
+          <div class="rec-readout">
+            <span id="rec-wave" class="waveform" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></span>
+            <p id="timer" class="timer">0:00</p>
+          </div>
+          <p id="status" class="status" role="status">Connecting to the host…</p>
+          <button id="retry" class="btn-primary" type="button" hidden>Retry upload</button>
+        </div>
+
+        <div class="source-transcript" aria-label="Transcript">
+          <div class="card-head">
+            <h3>Transcript</h3>
+            <div class="btn-group">
+              <button id="share-raw" class="btn-ghost" type="button" hidden>Share</button>
+              <button id="copy-raw" class="btn-ghost" type="button" hidden>Copy</button>
+            </div>
+          </div>
+          <p id="live" class="live-text placeholder">Your words appear here as you speak.</p>
+        </div>
+      </section>
+
+      <!-- NOTEBOOK PANEL (editorial draft sheet with physical page-index tabs) -->
+      <section id="rewrite" class="card notebook" data-ruled="true" aria-label="Notebook" hidden>
+        <div class="card-head">
+          <h2>Notebook <span class="optional">optional rewrite</span></h2>
+        </div>
+        <div id="profile-chips" class="segmented chips" role="radiogroup" aria-label="Profile"></div>
+        <div class="row">
+          <label class="select">
+            <span>Model</span>
+            <select id="target"></select>
+          </label>
+          <button id="run" class="btn-primary" type="button" disabled>Rewrite</button>
+        </div>
+
+        <div id="notebook-pages" class="notebook-pages" hidden>
+          <div id="notebook-tabs" class="nb-tabs" role="tablist" aria-label="Generated rewrites"></div>
+          <article id="notebook-sheet" class="nb-sheet" role="tabpanel">
+            <div class="nb-sheet-head">
+              <div>
+                <strong id="nb-title"></strong>
+                <span id="nb-meta" class="output-meta"></span>
+              </div>
+              <div class="btn-group">
+                <button id="nb-hud" class="btn-ghost" type="button" title="Show on glasses">HUD</button>
+                <button id="nb-rerun" class="btn-ghost" type="button">Re-run</button>
+                <button id="nb-share" class="btn-ghost" type="button" hidden>Share</button>
+                <button id="nb-copy" class="btn-ghost" type="button">Copy</button>
+              </div>
+            </div>
+            <p id="nb-text" class="nb-paper"></p>
+          </article>
+        </div>
+      </section>
+
+      <section class="card hints" aria-label="Glasses controls">
+        <h2>Glasses button</h2>
+        <ul>
+          <li><kbd>Press</kbd>Record or stop. On a result: next page</li>
+          <li><kbd>Double</kbd>Cancel a recording · back a page · when idle, show latest memo</li>
+          <li><kbd>Hold</kbd>Close the glasses view (press to reopen)</li>
+        </ul>
+      </section>
+    </section>
+
+    <!-- HISTORY -->
+    <section id="view-history" class="view" role="tabpanel" aria-labelledby="tab-history" hidden>
+      <div class="card-head">
+        <h2>History</h2>
+        <button id="history-new-memo" class="btn-ghost" type="button">New memo</button>
+      </div>
+      <ol id="history" class="history"></ol>
+      <p id="history-empty" class="empty">No recordings yet.</p>
+    </section>
+
+    <!-- PROFILES -->
+    <section id="view-profiles" class="view" role="tabpanel" aria-labelledby="tab-profiles" hidden>
+      <div class="card-head">
+        <h2>Profiles</h2>
+        <button id="new-profile" class="btn-primary" type="button">New profile</button>
+      </div>
+      <ol id="profile-list" class="profile-list"></ol>
+      <form id="profile-form" class="card form" hidden>
+        <h2 id="form-title">New profile</h2>
+        <div class="field">
+          <label for="f-label">Name</label>
+          <input id="f-label" maxlength="80" required>
+        </div>
+        <div class="field">
+          <label for="f-desc">Description</label>
+          <input id="f-desc" maxlength="280" placeholder="Optional">
+        </div>
+        <div class="field">
+          <label for="f-prompt">Prompt</label>
+          <textarea id="f-prompt" rows="7" maxlength="8000" required placeholder="Tell the model how to rewrite your transcript…"></textarea>
+        </div>
+        <div class="field">
+          <label for="f-target">Default model</label>
+          <select id="f-target"></select>
+        </div>
+        <div class="row end center">
+          <button id="f-delete" class="btn-ghost danger" type="button" hidden>Delete</button>
+          <button id="f-cancel" class="btn-ghost" type="button">Cancel</button>
+          <button id="f-save" class="btn-primary" type="submit">Save</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- SETTINGS -->
+    <section id="view-settings" class="view" hidden>
+      <div class="card-head">
+        <h2>Settings</h2>
+        <button id="btn-settings-back" class="btn-ghost" type="button">Done</button>
+      </div>
+
+      <form id="settings-form" class="card form" novalidate>
+        <h2>Server Connection</h2>
+        <div class="field">
+          <label for="cfg-server-url">Scribe server URL</label>
+          <input id="cfg-server-url" type="url" inputmode="url" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://your-host.example:8454" aria-describedby="cfg-server-url-hint" required>
+          <span id="cfg-server-url-hint" class="field-hint">HTTPS URL (or <code>http://127.0.0.1</code> for local testing) serving the Anvil Scribe <code>/v1/memos</code> API.</span>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="cfg-api-key">API key (optional)</label>
+            <span id="cfg-key-badge" class="badge" hidden>Configured</span>
+          </div>
+          <div class="row center">
+            <input id="cfg-api-key" type="password" maxlength="4096" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Optional Bearer token" aria-describedby="cfg-api-key-hint">
+            <button id="cfg-key-clear" class="btn-ghost danger" type="button" hidden>Clear</button>
+          </div>
+          <span id="cfg-api-key-hint" class="field-hint">Sent as <code>Authorization: Bearer</code>. Leave blank if your server authenticates via Tailscale identity.</span>
+        </div>
+
+        <label class="check-row">
+          <input id="cfg-remember-key" type="checkbox">
+          <span>
+            <strong>Remember API key in app storage</strong>
+            <span class="field-hint">Off by default (session-only in memory). When enabled, saved in this MemoMind account's isolated plugin storage.</span>
+          </span>
+        </label>
+
+        <p id="cfg-feedback" class="cfg-feedback" role="status" hidden></p>
+
+        <div class="row end center">
+          <button id="cfg-reset" class="btn-ghost danger" type="button">Reset</button>
+          <button id="cfg-test" class="btn-ghost" type="button">Test connection</button>
+          <button id="cfg-save" class="btn-primary" type="submit">Save &amp; connect</button>
+        </div>
+      </form>
+
+      <section class="card form" aria-label="Display settings">
+        <h2>Display</h2>
+        <div class="display-row">
+          <span class="field-label">Text size</span>
+          <div id="cfg-text-scale" class="segmented" role="radiogroup" aria-label="Text size">
+            <button type="button" role="radio" data-scale="compact" aria-checked="false">Compact</button>
+            <button type="button" role="radio" data-scale="default" aria-checked="true">Default</button>
+            <button type="button" role="radio" data-scale="large" aria-checked="false">Large</button>
+          </div>
+        </div>
+        <label class="check-row">
+          <input id="cfg-ruled-paper" type="checkbox" checked>
+          <span>
+            <strong>Ruled notebook paper</strong>
+            <span class="field-hint">Show warm editorial lines and spine margin in the Notebook draft sheet.</span>
+          </span>
+        </label>
+      </section>
+
+      <section class="card about-card" aria-label="About and privacy">
+        <h2>About &amp; Privacy</h2>
+        <p class="field-hint"><strong>Anvil Scribe 0.7.0</strong> for MemoMind. Audio and text go only to your configured server. Smart-glasses memos carry permanent non-training provenance (<code>excluded_device_terms</code>) and must never be used to train, fine-tune, or evaluate models.</p>
+      </section>
+    </section>
+
+    <footer id="foot" class="foot">Configure your own Anvil Scribe server in Settings. Nothing is sent until you connect.</footer>
+  </main>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <!-- Fallback when the host blocks the clipboard API: the text is selected for a manual copy. -->
+  <div id="copy-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="copy-title" hidden>
+    <div class="card sheet-body">
+      <h2 id="copy-title">Copy this text</h2>
+      <p class="status">This app can't reach the clipboard here. The text is selected: use your system's Copy.</p>
+      <textarea id="copy-text" rows="8" aria-label="Text to copy" readonly></textarea>
+      <div class="row end"><button id="copy-done" class="btn-primary" type="button">Done</button></div>
+    </div>
+  </div>
+</body>
+</html>

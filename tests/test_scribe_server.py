@@ -1,0 +1,388 @@
+"""Hermetic unit and integration tests for the standalone Scribe v3 backend and real-time router."""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import http.server
+import io
+import json
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "server"))
+
+from anvil_scribe_server import auth, cli, router, service  # noqa: E402
+
+
+def _request(port: int, method: str, path: str, *, headers=None, body=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        raw = resp.read()
+        data = json.loads(raw.decode("utf-8")) if raw else None
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+def _multipart(fields: dict[str, bytes | tuple[str, bytes]], boundary="anvil-test-boundary", line_end=b"\r\n"):
+    parts = []
+    for name, val in fields.items():
+        if isinstance(val, tuple):
+            filename, payload = val
+            parts.append(
+                b"--" + boundary.encode("ascii") + line_end
+                + f'Content-Disposition: form-data; name="{name}"; filename="{filename}"'.encode("utf-8") + line_end
+                + b"Content-Type: application/octet-stream" + line_end + line_end
+                + payload + line_end
+            )
+        else:
+            parts.append(
+                b"--" + boundary.encode("ascii") + line_end
+                + f'Content-Disposition: form-data; name="{name}"'.encode("utf-8") + line_end + line_end
+                + val + line_end
+            )
+    parts.append(b"--" + boundary.encode("ascii") + b"--" + line_end)
+    return f"multipart/form-data; boundary={boundary}", b"".join(parts)
+
+
+class ScribeServerTests(unittest.TestCase):
+    def test_auth_private_file_permissions_and_symlink_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            secret_file = p / "token.key"
+            secret_file.write_text("top-secret-token\n", encoding="utf-8")
+            os.chmod(secret_file, 0o644)
+            with self.assertRaises(auth.AuthFileError):
+                auth.read_private_auth_file(secret_file)
+            os.chmod(secret_file, 0o600)
+            self.assertEqual(auth.read_private_auth_file(secret_file).decode("utf-8").strip(), "top-secret-token")
+
+            link = p / "link.key"
+            link.symlink_to(secret_file)
+            with self.assertRaises(auth.AuthFileError):
+                auth.read_private_auth_file(link)
+
+    def test_config_fail_closed_auth_bind_and_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = pathlib.Path(tmp) / "scribe.toml"
+            cfg_path.write_text(
+                '[scribe]\nrouter_url = "http://127.0.0.1:8000"\nrouter_key_env = "RK"\n'
+                f'data_dir = "{tmp}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(service.ConfigError):
+                service.load_config(str(cfg_path), env={"RK": "router-secret"})
+
+            # Embedded credentials in router_url must be refused.
+            cfg_path.write_text(
+                '[scribe]\nrouter_url = "https://user:pass@router.example.test:8000"\nrouter_key_env = "RK"\n'
+                'client_token_env = "CT"\n'
+                f'data_dir = "{tmp}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(service.ConfigError):
+                service.load_config(str(cfg_path), env={"RK": "router-secret", "CT": "client-secret"})
+
+            # Non-loopback bind with trusted identity header must be refused.
+            cfg_path.write_text(
+                '[scribe]\nrouter_url = "http://127.0.0.1:8000"\nrouter_key_env = "RK"\n'
+                'allowed_logins_env = "LOGINS"\nlisten_host = "0.0.0.0"\nallow_container_bind = true\n'
+                f'data_dir = "{tmp}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(service.ConfigError):
+                service.load_config(str(cfg_path), env={"RK": "router-secret", "LOGINS": "user@example.test"})
+
+            # Bearer-only auth allows container bind cleanly.
+            cfg_path.write_text(
+                '[scribe]\nrouter_url = "http://127.0.0.1:8000"\nrouter_key_env = "RK"\n'
+                'client_token_env = "CT"\nlisten_host = "0.0.0.0"\nallow_container_bind = true\n'
+                f'data_dir = "{tmp}"\n',
+                encoding="utf-8",
+            )
+            loaded = service.load_config(str(cfg_path), env={"RK": "router-secret", "CT": "client-secret"})
+            self.assertEqual(loaded.client_token, "client-secret")
+            self.assertEqual(loaded.allowed_logins, frozenset())
+
+            # Router config rejects string typo allow_container_bind = "false" and non-string model.
+            rcfg_path = pathlib.Path(tmp) / "router.toml"
+            rcfg_path.write_text(
+                '[router]\nlisten_host = "0.0.0.0"\nallow_container_bind = "false"\nclient_token_env = "RT"\n'
+                '[router.audio_routes.stt]\nupstream_url = "http://127.0.0.1:30110"\nmodel = "whisper-1"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(router.RouterConfigError):
+                router.load_router_config(str(rcfg_path), env={"RT": "tok"})
+
+            rcfg_path.write_text(
+                '[router]\nlisten_host = "127.0.0.1"\nclient_token_env = "RT"\n'
+                '[router.audio_routes.stt]\nupstream_url = "http://127.0.0.1:30110"\nmodel = 123\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(router.RouterConfigError):
+                router.load_router_config(str(rcfg_path), env={"RT": "tok"})
+
+    def test_scribe_v3_auth_hardening_cors_provenance_and_crud(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = service.ScribeConfig(
+                router_url="http://127.0.0.1:8000",
+                router_key="rkey",
+                allowed_logins=frozenset(),
+                data_dir=pathlib.Path(tmp) / "data",
+                client_token="demo-client-token",
+                listen_host="127.0.0.1",
+                listen_port=0,
+                targets={
+                    "fast": service.Target(label="Fast", model="llm-fast", detail="demo", default=True),
+                },
+            )
+            srv = service.make_server(
+                cfg,
+                transcribe=lambda audio: f"transcribed {len(audio)} bytes",
+                rewrite=lambda prompt, alias, text: (f"[{alias}] {text}", alias),
+            )
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                status, _, data = _request(port, "GET", "/healthz")
+                self.assertEqual(status, 200)
+                self.assertTrue(data["ok"])
+
+                # Unauthenticated rejected with 401
+                status, _, _ = _request(port, "GET", "/v1/memos")
+                self.assertEqual(status, 401)
+
+                # Non-ASCII Authorization header returns clean 401 (no TypeError crash)
+                status, _, _ = _request(port, "GET", "/v1/memos", headers={"Authorization": "Bearer \xe9\xe8"})
+                self.assertEqual(status, 401)
+
+                # MemoMind iOS origin preflight allows Authorization header
+                memo_origin = "memo-plugin://0123456789abcdef0123456789abcdef.plugin.invalid"
+                status, hdrs, _ = _request(port, "OPTIONS", "/v1/memos", headers={"Origin": memo_origin})
+                self.assertEqual(status, 204)
+                self.assertIn("Authorization", hdrs.get("Access-Control-Allow-Headers", ""))
+
+                # Disallowed origin rejected
+                auth_hdr = {"Authorization": "Bearer demo-client-token"}
+                status, _, _ = _request(port, "GET", "/v1/memos", headers={**auth_hdr, "Origin": "https://evil.example.test"})
+                self.assertEqual(status, 403)
+
+                # Preview does not store a memo
+                ct, body = _multipart({"audio": ("preview.ogg", b"synthetic-ogg-bytes")})
+                status, _, prev = _request(port, "POST", "/v1/memos/preview", headers={**auth_hdr, "Content-Type": ct}, body=body)
+                self.assertEqual(status, 200)
+                self.assertEqual(prev["transcript"], "transcribed 19 bytes")
+
+                # Glasses upload creates evaluation-excluded memo with immutable policy
+                ct, body = _multipart({"audio": ("memo.ogg", b"synthetic-audio"), "durationMs": b"1200", "origin": b"glasses"})
+                status, _, memo = _request(port, "POST", "/v1/memos", headers={**auth_hdr, "Content-Type": ct}, body=body)
+                self.assertEqual(status, 200)
+                self.assertEqual(memo["origin"], "glasses")
+                self.assertEqual(memo["trainingPolicy"], service.TRAINING_POLICY_EXCLUDED)
+                self.assertTrue((cfg.data_dir / service.EVALUATION_EXCLUDED_MARKER).is_file())
+
+                # Text memo creation + custom profile CRUD + delete
+                status, _, text_memo = _request(
+                    port, "POST", "/v1/memos",
+                    headers={**auth_hdr, "Content-Type": "application/json"},
+                    body=json.dumps({"transcript": "Draft release notes", "origin": "desktop_typed"}).encode(),
+                )
+                self.assertEqual(status, 201)
+                self.assertEqual(text_memo["origin"], "desktop_typed")
+
+                status, _, created_prof = _request(
+                    port, "POST", "/v1/memos/profiles",
+                    headers={**auth_hdr, "Content-Type": "application/json"},
+                    body=json.dumps({"label": "Changelog", "prompt": "Write bullet points."}).encode(),
+                )
+                self.assertEqual(status, 200)
+                prof_id = created_prof["profile"]["id"]
+                status, _, _ = _request(port, "DELETE", f"/v1/memos/profiles/{prof_id}", headers=auth_hdr)
+                self.assertEqual(status, 204)
+
+                # Attempting to mutate trainingPolicy is refused
+                status, _, _ = _request(
+                    port, "PATCH", f"/v1/memos/{memo['id']}/transcript",
+                    headers={**auth_hdr, "Content-Type": "application/json"},
+                    body=json.dumps({"transcript": "x", "expectedRevision": 1, "trainingPolicy": "none"}).encode(),
+                )
+                self.assertEqual(status, 403)
+
+                # Process with Idempotency-Key deduplicates identical retries and rejects mismatched payloads
+                proc_hdrs = {**auth_hdr, "Content-Type": "application/json", "Idempotency-Key": "req-001"}
+                proc_body = json.dumps({"profile": "email", "target": "fast"}).encode()
+                status, _, out1 = _request(port, "POST", f"/v1/memos/{memo['id']}/process", headers=proc_hdrs, body=proc_body)
+                self.assertEqual(status, 200)
+                status, _, out2 = _request(port, "POST", f"/v1/memos/{memo['id']}/process", headers=proc_hdrs, body=proc_body)
+                self.assertEqual(status, 200)
+                self.assertEqual(out1["output"]["id"], out2["output"]["id"])
+
+                bad_body = json.dumps({"profile": "summary", "target": "fast"}).encode()
+                status, _, _ = _request(port, "POST", f"/v1/memos/{memo['id']}/process", headers=proc_hdrs, body=bad_body)
+                self.assertEqual(status, 409)
+
+                # Delete output and delete memo
+                status, _, _ = _request(port, "DELETE", f"/v1/memos/{memo['id']}/outputs/{out1['output']['id']}", headers=auth_hdr)
+                self.assertEqual(status, 200)
+                status, _, _ = _request(port, "DELETE", f"/v1/memos/{text_memo['id']}", headers=auth_hdr)
+                self.assertEqual(status, 204)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_end_to_end_scribe_to_router_to_openai_upstreams_and_edge_cases(self):
+        seen_upstream = []
+
+        class UpstreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length)
+                seen_upstream.append({
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "ct": self.headers.get("Content-Type", ""),
+                    "body": raw,
+                })
+                if self.path == "/v1/audio/transcriptions":
+                    # Verify OpenAI-compatible multipart form-data with file + model
+                    ct = self.headers.get("Content-Type", "")
+                    if not ct.startswith("multipart/form-data"):
+                        self.send_response(415)
+                        self.end_headers()
+                        return
+                    _, parts = router._parse_multipart_parts(ct, raw)
+                    fields = {name: payload for _, name, payload in parts if name}
+                    payload = json.dumps({
+                        "text": f"stt({fields.get('model', b'').decode()}):{len(fields.get('file', b''))}B",
+                    }).encode("utf-8")
+                elif self.path == "/v1/chat/completions":
+                    req = json.loads(raw.decode("utf-8"))
+                    payload = json.dumps({
+                        "model": req["model"],
+                        "choices": [{"message": {"content": f"rewritten by {req['model']}"}}],
+                    }).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upstream_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+        up_port = upstream_srv.server_address[1]
+        threading.Thread(target=upstream_srv.serve_forever, daemon=True).start()
+
+        rcfg = router.RouterConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            client_token="router-token-xyz",
+            audio_routes={
+                "stt-fast": router.RouteTarget("stt-fast", f"http://127.0.0.1:{up_port}", "parakeet-v2", "/v1/audio/transcriptions", "up-stt-key"),
+            },
+            chat_routes={
+                "llm-fast": router.RouteTarget("llm-fast", f"http://127.0.0.1:{up_port}", "qwen-7b", "/v1/chat/completions", "up-llm-key"),
+            },
+            default_audio_route="stt-fast",
+        )
+        rsrv = router.make_router_server(rcfg)
+        rport = rsrv.server_address[1]
+        threading.Thread(target=rsrv.serve_forever, daemon=True).start()
+
+        try:
+            # Non-ASCII Bearer token returns 401 cleanly (no crash)
+            status, _, _ = _request(rport, "GET", "/v1/models", headers={"Authorization": "Bearer \xe9"})
+            self.assertEqual(status, 401)
+
+            rauth = {"Authorization": "Bearer router-token-xyz"}
+            status, _, models = _request(rport, "GET", "/v1/models", headers=rauth)
+            self.assertEqual(status, 200)
+            self.assertEqual({m["id"] for m in models["data"]}, {"stt-fast", "llm-fast"})
+
+            # Real Scribe client functions -> real-time router -> OpenAI multipart STT & Chat upstreams!
+            scfg = service.ScribeConfig(
+                router_url=f"http://127.0.0.1:{rport}",
+                router_key="router-token-xyz",
+                allowed_logins=frozenset(),
+                data_dir=pathlib.Path(tempfile.gettempdir()),
+                route="stt-fast",
+                client_token="ct",
+            )
+            wav_bytes = service.wav_header(32) + (b"\x01\x02" * 16)
+            transcript = service.transcribe_segment(scfg, wav_bytes)
+            self.assertEqual(transcript, f"stt(parakeet-v2):{len(wav_bytes)}B")
+            self.assertEqual(seen_upstream[-1]["auth"], "Bearer up-stt-key")
+
+            rewritten, model_used = service.rewrite_transcript(scfg, "Rewrite clearly", "llm-fast", transcript)
+            self.assertEqual(rewritten, "rewritten by qwen-7b")
+            self.assertEqual(model_used, "qwen-7b")
+            self.assertEqual(seen_upstream[-1]["auth"], "Bearer up-llm-key")
+
+            # Unknown explicit audio route in JSON envelope returns 404 (no silent fallback to default_audio_route!)
+            status, _, _ = _request(
+                rport, "POST", "/v1/audio/transcriptions",
+                headers={**rauth, "Content-Type": "application/json"},
+                body=json.dumps({"route": "missing-route", "audio_b64": "AAAA"}).encode(),
+            )
+            self.assertEqual(status, 404)
+
+            # Multipart edge case: filename="model" and LF-only line endings must preserve audio bytes intact!
+            raw_audio = b"RIFF0000WAVEbinary-audio-payload"
+            ct, body = _multipart({"file": ("model", raw_audio)}, line_end=b"\n")
+            status, _, stt = _request(rport, "POST", "/v1/audio/transcriptions", headers={**rauth, "Content-Type": ct}, body=body)
+            self.assertEqual(status, 200)
+            self.assertEqual(stt["text"], f"stt(parakeet-v2):{len(raw_audio)}B")
+            self.assertIn(raw_audio, seen_upstream[-1]["body"])
+
+            # router_auth = "none" omits Authorization header completely when calling upstream directly
+            noauth_cfg = service.ScribeConfig(
+                router_url=f"http://127.0.0.1:{up_port}",
+                router_key="",
+                allowed_logins=frozenset(),
+                data_dir=pathlib.Path(tempfile.gettempdir()),
+                client_token="ct",
+            )
+            text, _ = service.rewrite_transcript(noauth_cfg, "sys", "direct-model", "hello")
+            self.assertEqual(text, "rewritten by direct-model")
+            self.assertIsNone(seen_upstream[-1]["auth"])
+
+            # CLI validate works offline on the real tracked deploy/*.example.toml files
+            with mock.patch.dict(os.environ, {
+                "SCRIBE_ROUTER_TOKEN": "synthetic-router-token",
+                "SCRIBE_CLIENT_TOKEN": "synthetic-client-token",
+            }, clear=False):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli.main(["router", "validate", "--config", str(REPO_ROOT / "deploy" / "router.example.toml")])
+                self.assertEqual(rc, 0)
+                self.assertIn("stt-fast", buf.getvalue())
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli.main(["scribe", "validate", "--config", str(REPO_ROOT / "deploy" / "scribe.example.toml")])
+                self.assertEqual(rc, 0)
+                self.assertIn('"fast"', buf.getvalue())
+        finally:
+            rsrv.shutdown()
+            rsrv.server_close()
+            upstream_srv.shutdown()
+            upstream_srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

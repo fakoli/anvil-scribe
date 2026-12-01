@@ -1,0 +1,1525 @@
+import { createGMPlugin, opusRecordingToOgg } from './vendor/gm-plugin-web-sdk.esm.js';
+import { pageText, paginate } from './paging.js';
+import {
+  CONFIG_STORAGE_KEY,
+  KEY_STORAGE_KEY,
+  TEXT_SCALE_VALUES,
+  buildAuthHeaders,
+  formatHostLabel,
+  normalizeConfig,
+  urlOrigin,
+  validateApiKey,
+  validateServerUrl,
+} from './config.js';
+
+const MAX_MEMO_MS = 5 * 60 * 1000;
+const UPLOAD_TIMEOUT_MS = 90_000;
+const PROCESS_TIMEOUT_MS = 60_000; // server bounds the LLM at 45 s
+const PREVIEW_EVERY_MS = 2000;
+const PREVIEW_WINDOW_FRAMES = 1500;
+const PREVIEW_TIMEOUT_MS = 8000;
+const GLASSES_CHARS = 280; // live text only: ~7 wrapped lines on the 600x350 card; results page instead
+const HUD_MAX_RETRIES = 6;
+
+const gm = createGMPlugin();
+const $ = (id) => document.getElementById(id);
+
+const PILL_TEXT = {
+  idle: 'Ready',
+  unconfigured: 'Setup needed',
+  recording: 'Recording',
+  uploading: 'Working',
+  starting: 'Starting',
+  error: 'Error',
+  connecting: 'Connecting',
+};
+
+const CAN_SHARE = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+// Config & display preferences
+let config = normalizeConfig({});
+let apiKey = '';
+let pendingClearKey = false;
+let storageAvailable = false;
+let settingsOpen = false;
+let userMutatedSettings = false;
+let activeTab = 'compose';
+let configGeneration = 0;
+let captureToken = 0;
+let lifecycleState = 'running';
+
+// Recording state: starting -> idle -> starting -> recording -> uploading -> idle
+let state = 'starting';
+let capture = null;
+let consumer = null;
+let frames = []; // one Uint8Array per 20 ms Opus frame
+let droppedFrames = 0;
+let previewTimer = null;
+let previewBusy = false;
+let previewedFrames = 0;
+let previewAbort = null;
+let uploadAbort = null;
+let loadProfilesAbort = null;
+let loadHistoryAbort = null;
+let rewriteAbort = null;
+let clockTimer = null;
+let startedAt = 0;
+let cancelled = false;
+let closed = false;
+let pendingUpload = null; // { ogg, durationMs, droppedFrames } kept after a failed upload so it can be retried
+
+// Scribe state (profiles, targets, active memo + notebook page, history).
+let scribeServer = false;
+let profiles = [];
+let targets = [];
+let historyCount = 0;
+let selectedProfile = null;
+let currentMemo = null; // { id, transcript, outputs: [] }
+let notebookEntries = []; // [{ profile, profileLabel, target, text, ms, state?: 'pending'|'failed' }]
+let activeOutputIndex = -1;
+let pager = null; // the result on the glasses, split into pages: { pages, index }
+let glassesOpen = true; // false after Hold closes the glasses view
+
+// Serialized HUD writer state
+let pageCreated = false;
+let hudRetryTimer = null;
+let hudRetryCount = 0;
+let lastHud = null; // { text, paging } for bounded retry when web_bridge.gmp is still booting
+let hudInFlight = false;
+let hudQueued = null;
+
+// Copy sheet focus restore
+let copySheetOpener = null;
+
+// SDK teardown handles
+const sdkUnsubs = [];
+let deviceSubId = null;
+
+const tail = (text, n) => (text.length > n ? `…${text.slice(-n)}` : text);
+const clock = (ms) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
+const when = (iso) => new Date(iso || Date.now()).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+const NO_TRANSCRIPT = 'Transcription failed. The audio is kept on your server.';
+const memoText = (memo) => (memo?.outputs?.length ? memo.outputs[memo.outputs.length - 1].text
+  : memo?.transcript == null ? NO_TRANSCRIPT : memo.transcript || '(empty transcript)');
+const isConfigured = () => Boolean(config.serverUrl);
+
+// ---------- safe storage & display preferences ----------
+
+async function storageGet(key) {
+  if (!storageAvailable) return null;
+  try {
+    const res = await gm.storage.get(key);
+    return res?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function storageSet(key, value) {
+  if (!storageAvailable) return false;
+  try {
+    await gm.storage.set(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function storageRemove(key) {
+  if (!storageAvailable) return false;
+  try {
+    await gm.storage.remove(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function showGlassesConnection(connected) {
+  const el = $('glasses-state');
+  el.textContent = connected === true ? 'Connected' : connected === false ? 'Disconnected' : 'Unknown';
+  el.dataset.tone = connected === true ? 'ok' : connected === false ? 'bad' : 'muted';
+}
+
+function applyDisplayPreferences() {
+  const scale = TEXT_SCALE_VALUES[config.textScale] || '1';
+  document.documentElement.style.setProperty('--text-scale', scale);
+  $('rewrite').dataset.ruled = String(config.ruledPaper !== false);
+  $('cfg-ruled-paper').checked = config.ruledPaper !== false;
+  for (const button of $('cfg-text-scale').querySelectorAll('button')) {
+    const selected = button.dataset.scale === config.textScale;
+    button.setAttribute('aria-checked', String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  }
+}
+
+function updateConnectionChrome(status = null) {
+  const dot = $('conn-dot');
+  const sub = $('conn-sub');
+  const foot = $('foot');
+  if (!isConfigured()) {
+    dot.dataset.state = 'unconfigured';
+    sub.textContent = 'Offline · configure your server';
+    foot.textContent = 'Configure your own Anvil Scribe server in Settings. Nothing is sent until you connect.';
+    return;
+  }
+  const host = formatHostLabel(config.serverUrl);
+  if (status === 'error') {
+    dot.dataset.state = 'error';
+    sub.textContent = `Unable to reach ${host}`;
+  } else {
+    dot.dataset.state = 'connected';
+    sub.textContent = `Connected · ${host}`;
+  }
+  foot.textContent = `Audio and text go only to ${host}. Nothing is sent to MemoMind or a third-party cloud.`;
+}
+
+function updateTabCounts() {
+  $('tab-history-count').textContent = historyCount > 0 ? `(${historyCount})` : '';
+  $('tab-profiles-count').textContent = profiles.length > 0 ? `(${profiles.length})` : '';
+}
+
+// ---------- small helpers ----------
+
+async function api(path, {
+  method = 'GET',
+  json,
+  body,
+  timeoutMs = 15000,
+  baseUrl = config.serverUrl,
+  token = apiKey,
+  controller = new AbortController(),
+} = {}) {
+  if (!baseUrl) throw new Error('No Anvil Scribe server configured.');
+  const timer = setTimeout(() => controller.abort('timeout'), timeoutMs);
+  try {
+    const extra = json !== undefined ? { 'Content-Type': 'application/json' } : {};
+    const init = {
+      method,
+      credentials: 'omit',
+      redirect: 'error',
+      headers: buildAuthHeaders(token, extra),
+      signal: controller.signal,
+    };
+    if (json !== undefined) init.body = JSON.stringify(json);
+    else if (body) init.body = body;
+    const response = await fetch(baseUrl + path, init);
+    const data = response.status === 204 ? null : await response.json().catch(() => null);
+    if (!response.ok) {
+      const error = new Error(data?.error || `server answered HTTP ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  } catch (error) {
+    if (error.name === 'AbortError' && controller.signal.reason === 'timeout') {
+      error.message = 'Result not yet confirmed: the server did not answer in time.';
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let toastTimer = null;
+function toast(message) {
+  const node = $('toast');
+  node.textContent = message;
+  node.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { node.hidden = true; }, 1600);
+}
+
+function openCopySheet(text) {
+  copySheetOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const sheet = $('copy-sheet');
+  $('app-main').inert = true;
+  $('copy-text').value = text;
+  sheet.hidden = false;
+  $('copy-text').focus();
+  $('copy-text').select();
+}
+
+function closeCopySheet() {
+  const sheet = $('copy-sheet');
+  if (sheet.hidden) return;
+  sheet.hidden = true;
+  $('app-main').inert = false;
+  copySheetOpener?.focus();
+  copySheetOpener = null;
+}
+
+async function copyText(text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return toast(`Copied ${what}`);
+  } catch {
+    // Older WebViews: try the legacy copy command on a hidden textarea.
+  }
+  const area = Object.assign(document.createElement('textarea'), { value: text });
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.append(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  area.remove();
+  if (ok) return toast(`Copied ${what}`);
+  openCopySheet(text);
+}
+
+async function shareText(text, title) {
+  if (!CAN_SHARE || !text) return;
+  try {
+    await navigator.share({ title: title || 'Anvil Scribe', text });
+  } catch (error) {
+    if (error?.name !== 'AbortError') toast('Share unavailable');
+  }
+}
+
+function copyButton(getText, what) {
+  const button = Object.assign(document.createElement('button'), { type: 'button', className: 'btn-ghost', textContent: 'Copy' });
+  button.addEventListener('click', () => void copyText(getText(), what));
+  return button;
+}
+
+function clearHudRetry() {
+  clearTimeout(hudRetryTimer);
+  hudRetryTimer = null;
+}
+
+// Serialized single text card on the glasses. Failures here must never lose the recording itself.
+function showOnGlasses(text, paging = false) {
+  if (!paging) pager = null;
+  lastHud = { text, paging };
+  if (closed) return Promise.resolve();
+  if (!glassesOpen) { // anything new to show reopens the view closed by Hold
+    glassesOpen = true;
+    pageCreated = false;
+  }
+  hudQueued = { text, paging };
+  if (hudInFlight) return Promise.resolve();
+  return drainHudQueue();
+}
+
+async function drainHudQueue() {
+  hudInFlight = true;
+  try {
+    while (hudQueued !== null && !closed && glassesOpen) {
+      const next = hudQueued;
+      hudQueued = null;
+      try {
+        if (!pageCreated) {
+          await gm.display.createPage();
+          if (closed || !glassesOpen) return;
+          pageCreated = true;
+        }
+        await gm.display.updateText({ id: 1, x: 20, y: 20, width: 560, height: 310, border: 1, radius: 8, text: next.text });
+        hudRetryCount = 0;
+        clearHudRetry();
+      } catch (error) {
+        pageCreated = false;
+        console.warn('glasses display failed', error);
+        if (error?.code === 'CAPABILITY_UNAVAILABLE' && glassesOpen && !closed && lifecycleState === 'running' && hudRetryCount < HUD_MAX_RETRIES && !hudRetryTimer) {
+          const waitMs = Math.min(4000, 800 * (2 ** hudRetryCount));
+          hudRetryCount += 1;
+          hudRetryTimer = setTimeout(() => {
+            hudRetryTimer = null;
+            if (!closed && glassesOpen && lifecycleState === 'running' && lastHud) {
+              void showOnGlasses(lastHud.text, lastHud.paging);
+            }
+          }, waitMs);
+        }
+        break;
+      }
+    }
+  } finally {
+    hudInFlight = false;
+  }
+}
+
+function showResult(text) {
+  pager = { pages: paginate(text), index: 0 };
+  return showOnGlasses(pageText(pager.pages, 0), true);
+}
+
+// ---------- recording ----------
+
+function oggFromFrames(start = 0) {
+  const slice = frames.slice(start);
+  const data = new Uint8Array(slice.reduce((n, f) => n + f.length, 0));
+  let offset = 0;
+  for (const f of slice) { data.set(f, offset); offset += f.length; }
+  return opusRecordingToOgg({ data, frameLengths: slice.map((f) => f.length) });
+}
+
+function setLive(text, mode) {
+  const live = $('live');
+  live.textContent = text;
+  live.className = `live-text ${mode}`;
+}
+
+function setState(next, message, pillState = next) {
+  state = next;
+  const button = $('record');
+  button.dataset.state = next;
+  button.disabled = closed || !isConfigured() || next === 'uploading' || next === 'starting';
+  button.setAttribute('aria-label', next === 'recording' ? 'Stop and transcribe' : 'Start recording');
+  $('rec-wave').hidden = next !== 'recording';
+  $('pill').dataset.state = pillState;
+  $('pill').textContent = PILL_TEXT[pillState] ?? pillState;
+  if (message !== undefined) $('status').textContent = message;
+  updateRunButton();
+  updateRerunButton();
+}
+
+function startClock() {
+  startedAt = Date.now();
+  $('timer').textContent = '0:00';
+  clearInterval(clockTimer);
+  clockTimer = setInterval(() => { $('timer').textContent = clock(Date.now() - startedAt); }, 250);
+}
+
+function stopTimers() {
+  clearInterval(previewTimer);
+  clearInterval(clockTimer);
+  previewTimer = null;
+  clockTimer = null;
+}
+
+async function teardownActiveWork() {
+  captureToken += 1;
+  cancelled = true;
+  stopTimers();
+  previewAbort?.abort('reset');
+  previewAbort = null;
+  uploadAbort?.abort('reset');
+  uploadAbort = null;
+  loadProfilesAbort?.abort('reset');
+  loadProfilesAbort = null;
+  loadHistoryAbort?.abort('reset');
+  loadHistoryAbort = null;
+  rewriteAbort?.abort('reset');
+  rewriteAbort = null;
+  pendingUpload = null;
+  $('retry').hidden = true;
+  if (capture) {
+    await endCapture();
+  }
+  frames = [];
+  droppedFrames = 0;
+  previewedFrames = 0;
+}
+
+// Best effort: a slow or failed preview never blocks recording or the final upload.
+async function preview() {
+  if (previewBusy || state !== 'recording' || !isConfigured() || lifecycleState !== 'running' || frames.length === previewedFrames) return;
+  previewBusy = true;
+  previewedFrames = frames.length;
+  const session = capture;
+  const gen = configGeneration;
+  const controller = new AbortController();
+  previewAbort = controller;
+  try {
+    const form = new FormData();
+    form.append('audio', oggFromFrames(Math.max(0, frames.length - PREVIEW_WINDOW_FRAMES)), 'preview.ogg');
+    const { transcript } = await api('/v1/memos/preview', {
+      method: 'POST', body: form, timeoutMs: PREVIEW_TIMEOUT_MS, controller,
+    });
+    if (gen === configGeneration && state === 'recording' && capture === session && transcript) {
+      setLive(transcript, 'streaming');
+      void showOnGlasses(`REC · ${tail(transcript, GLASSES_CHARS)}`);
+    }
+  } catch {
+    // keep recording; the next tick tries again
+  } finally {
+    if (previewAbort === controller) previewAbort = null;
+    previewBusy = false;
+  }
+}
+
+async function startRecording() {
+  if (!isConfigured() || closed) return;
+  const token = ++captureToken;
+  const gen = configGeneration;
+  frames = [];
+  droppedFrames = 0;
+  previewedFrames = 0;
+  cancelled = false;
+  setState('starting', 'Starting microphone…', 'starting');
+  let session;
+  try {
+    session = await gm.audio.openCapture({
+      codec: 'opus',
+      sampleRate: 16000,
+      channels: 1,
+      profile: 'reliable',
+      maxDurationMs: MAX_MEMO_MS,
+      pickupMode: 'frontFocus',
+      noiseReduction: true,
+    });
+  } catch (error) {
+    if (closed || cancelled || gen !== configGeneration || token !== captureToken) return;
+    throw error;
+  }
+  if (closed || cancelled || lifecycleState !== 'running' || gen !== configGeneration || token !== captureToken) {
+    await session.stop().catch(() => {});
+    return;
+  }
+  capture = session;
+  setState('recording', 'Listening… press again to stop, double-press to cancel.');
+  setLive('Listening…', 'placeholder');
+  $('copy-raw').hidden = true;
+  $('share-raw').hidden = true;
+  startClock();
+  void showOnGlasses('REC · Recording\nPress to stop · double-press to cancel');
+  consumer = (async () => {
+    const reader = session.stream.getReader();
+    try {
+      while (true) {
+        const { value: chunk, done: ended } = await reader.read();
+        if (ended) break;
+        let offset = 0;
+        for (const length of chunk.frameLengths) {
+          frames.push(chunk.data.subarray(offset, offset + length));
+          offset += length;
+        }
+        droppedFrames += chunk.droppedFrameCount;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+  previewTimer = setInterval(() => void preview(), PREVIEW_EVERY_MS);
+  consumer.then(() => { if (state === 'recording' && capture === session && gen === configGeneration) void stopRecording(); },
+    (error) => {
+      if (capture !== session || state !== 'recording' || gen !== configGeneration) return;
+      if (frames.length) void stopRecording();
+      else fail(error);
+    });
+}
+
+async function endCapture() {
+  const session = capture;
+  const activeConsumer = consumer;
+  capture = null;
+  consumer = null;
+  stopTimers();
+  previewAbort?.abort('capture-end');
+  previewAbort = null;
+  let result = { durationMs: frames.length * 20 };
+  if (session) {
+    try {
+      result = await session.stop();
+    } catch {
+      result = { durationMs: frames.length * 20 };
+    }
+  }
+  if (activeConsumer) await activeConsumer.catch(() => {});
+  return result;
+}
+
+async function stopRecording() {
+  if (!capture) return;
+  const gen = configGeneration;
+  setState('uploading', 'Finishing recording…');
+  try {
+    const result = await endCapture();
+    if (cancelled || closed || gen !== configGeneration) return;
+    if (frames.length === 0) {
+      setState('idle', 'Nothing was recorded.');
+      void showOnGlasses('No audio captured');
+      return;
+    }
+    const ogg = oggFromFrames(0);
+    await upload(ogg, result.durationMs, droppedFrames);
+  } catch (error) {
+    if (!closed && gen === configGeneration) fail(error);
+  }
+}
+
+async function cancelRecording() {
+  if (state !== 'recording' || !capture) return;
+  const gen = configGeneration;
+  cancelled = true;
+  setState('uploading', 'Cancelling…');
+  await endCapture();
+  if (closed || gen !== configGeneration) return;
+  frames = [];
+  setState('idle', 'Cancelled. Nothing was saved.');
+  setLive('Recording cancelled.', 'placeholder');
+  $('timer').textContent = '0:00';
+  void showOnGlasses('Recording cancelled\nNothing was saved');
+}
+
+async function upload(ogg, durationMs, dropped = 0) {
+  if (!isConfigured() || closed) return;
+  const gen = configGeneration;
+  setState('uploading', `Transcribing ${(durationMs / 1000).toFixed(1)} s on your server…`);
+  void showOnGlasses('Transcribing…');
+  const form = new FormData();
+  form.append('audio', ogg, `scribe-${Date.now()}.ogg`);
+  form.append('durationMs', String(durationMs));
+  form.append('droppedFrames', String(dropped));
+  const controller = new AbortController();
+  uploadAbort = controller;
+  try {
+    const memo = await api('/v1/memos', { method: 'POST', body: form, timeoutMs: UPLOAD_TIMEOUT_MS, controller });
+    if (closed || gen !== configGeneration) return;
+    pendingUpload = null;
+    $('retry').hidden = true;
+    memo.outputs = memo.outputs || [];
+    loadIntoComposeView(memo);
+    setState('idle', scribeServer ? 'Saved. Rewrite it in the Notebook, or copy as is.' : 'Saved to your server.');
+    void (memo.transcript == null ? showOnGlasses('Transcription failed\nAudio kept on your server') : showResult(memo.transcript || '(empty transcript)'));
+    if (scribeServer) void loadHistory(gen);
+  } catch (error) {
+    if (closed || gen !== configGeneration || controller.signal.reason === 'reset') return;
+    pendingUpload = { ogg, durationMs, droppedFrames: dropped };
+    fail(error);
+    $('status').textContent += ' The recording is kept here: tap Retry upload.';
+    $('retry').hidden = false;
+  } finally {
+    if (uploadAbort === controller) uploadAbort = null;
+  }
+}
+
+function fail(error) {
+  stopTimers();
+  previewAbort?.abort('fail');
+  previewAbort = null;
+  if (capture) {
+    const activeCapture = capture;
+    capture = null;
+    void activeCapture.stop().catch(() => {});
+  }
+  setState('idle', `${error?.code ? `${error.code}: ` : ''}${error?.message || String(error)}`, 'error');
+  void showOnGlasses(`Failed\n${error?.message || String(error)}`);
+}
+
+async function toggleRecording() {
+  if (state !== 'idle' && state !== 'recording') return;
+  if (!isConfigured()) return;
+  try {
+    if (state === 'recording') await stopRecording();
+    else await startRecording();
+  } catch (error) {
+    fail(error);
+  }
+}
+
+// ---------- Compose Source & Notebook (desktop studio parity) ----------
+
+function targetLabel(targetId) {
+  return targets.find((t) => t.id === targetId)?.label || targetId || '';
+}
+
+function updateRerunButton() {
+  const entry = notebookEntries[activeOutputIndex];
+  $('nb-rerun').disabled = !entry || entry.state === 'pending' || state !== 'idle' || !isConfigured();
+}
+
+function renderNotebook({ preserveFocus = false } = {}) {
+  const container = $('notebook-pages');
+  if (!notebookEntries.length) {
+    container.hidden = true;
+    $('notebook-tabs').replaceChildren();
+    $('nb-title').textContent = '';
+    $('nb-meta').textContent = '';
+    $('nb-text').textContent = '';
+    $('notebook-sheet').removeAttribute('aria-labelledby');
+    activeOutputIndex = -1;
+    return;
+  }
+  if (activeOutputIndex < 0 || activeOutputIndex >= notebookEntries.length) {
+    activeOutputIndex = notebookEntries.length - 1;
+  }
+  container.hidden = false;
+  const tabs = $('notebook-tabs');
+  tabs.replaceChildren(...notebookEntries.map((entry, idx) => {
+    const label = entry.profileLabel || entry.profile || 'Rewrite';
+    const tLabel = targetLabel(entry.target);
+    const selected = idx === activeOutputIndex;
+    const tab = Object.assign(document.createElement('button'), {
+      id: `nb-tab-${idx}`,
+      type: 'button',
+      textContent: tLabel ? `${label} · ${tLabel}` : label,
+    });
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', String(selected));
+    tab.setAttribute('aria-controls', 'notebook-sheet');
+    tab.tabIndex = selected ? 0 : -1;
+    tab.addEventListener('click', () => {
+      activeOutputIndex = idx;
+      renderNotebook({ preserveFocus: true });
+    });
+    return tab;
+  }));
+
+  if (preserveFocus) {
+    tabs.children[activeOutputIndex]?.focus();
+  }
+
+  const current = notebookEntries[activeOutputIndex];
+  const sheet = $('notebook-sheet');
+  sheet.setAttribute('aria-labelledby', `nb-tab-${activeOutputIndex}`);
+  sheet.dataset.state = current.state || 'ready';
+  $('nb-title').textContent = current.profileLabel || current.profile || 'Rewrite';
+  $('nb-meta').textContent = [targetLabel(current.target), current.ms ? `${(current.ms / 1000).toFixed(1)} s` : ''].filter(Boolean).join(' · ');
+  $('nb-text').textContent = current.text || '';
+  const ready = !current.state;
+  $('nb-copy').hidden = !ready;
+  $('nb-share').hidden = !(ready && CAN_SHARE);
+  $('nb-hud').hidden = !ready;
+  $('nb-rerun').hidden = current.state === 'pending' || !current.profile;
+  updateRerunButton();
+}
+
+function loadIntoComposeView(memo) {
+  currentMemo = memo;
+  $('new-memo').hidden = false;
+  setLive(memo.transcript ?? NO_TRANSCRIPT, memo.transcript == null ? 'placeholder' : 'final');
+  $('copy-raw').hidden = !memo.transcript;
+  $('share-raw').hidden = !(memo.transcript && CAN_SHARE);
+  $('rewrite').hidden = !scribeServer || memo.transcript == null;
+  notebookEntries = (memo.outputs || []).map((o) => ({ ...o }));
+  activeOutputIndex = notebookEntries.length - 1;
+  renderNotebook();
+  updateRunButton();
+}
+
+function resetComposeView({ updateGlasses = true } = {}) {
+  currentMemo = null;
+  pendingUpload = null;
+  $('retry').hidden = true;
+  $('new-memo').hidden = true;
+  $('timer').textContent = '0:00';
+  setLive('Your words appear here as you speak.', 'placeholder');
+  $('copy-raw').hidden = true;
+  $('share-raw').hidden = true;
+  $('rewrite').hidden = true;
+  notebookEntries = [];
+  activeOutputIndex = -1;
+  renderNotebook();
+  updateRunButton();
+  if (updateGlasses && state === 'idle' && isConfigured()) {
+    $('status').textContent = 'Tap the mic or press the glasses button.';
+    void showReady();
+  }
+}
+
+function outputCard(output) {
+  const li = Object.assign(document.createElement('li'), { className: 'output' });
+  const head = Object.assign(document.createElement('div'), { className: 'output-head' });
+  const title = document.createElement('div');
+  title.append(Object.assign(document.createElement('strong'), { textContent: output.profileLabel || output.profile }));
+  const meta = Object.assign(document.createElement('span'), { className: 'output-meta' });
+  meta.textContent = [targetLabel(output.target), output.ms ? `${(output.ms / 1000).toFixed(1)} s` : ''].filter(Boolean).join(' · ');
+  title.append(meta);
+  const actions = Object.assign(document.createElement('div'), { className: 'btn-group' });
+  const hudBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'btn-ghost', textContent: 'HUD', title: 'Show on glasses' });
+  hudBtn.addEventListener('click', () => { void showResult(output.text); toast('Shown on glasses'); });
+  actions.append(hudBtn, copyButton(() => output.text, output.profileLabel || 'text'));
+  head.append(title, actions);
+  li.append(head, Object.assign(document.createElement('p'), { className: 'output-text', textContent: output.text }));
+  return li;
+}
+
+function renderProfileChips() {
+  const list = $('profile-chips');
+  list.replaceChildren(...profiles.map((profile, idx) => {
+    const selected = profile.id === selectedProfile;
+    const chip = Object.assign(document.createElement('button'), { type: 'button', textContent: profile.label });
+    chip.setAttribute('role', 'radio');
+    chip.setAttribute('aria-checked', String(selected));
+    chip.tabIndex = selected || (!selectedProfile && idx === 0) ? 0 : -1;
+    chip.title = profile.description || '';
+    chip.addEventListener('click', () => {
+      selectedProfile = selectedProfile === profile.id ? null : profile.id;
+      if (selectedProfile && profile.target) $('target').value = profile.target;
+      // Update aria-checked and roving tabindex in place to preserve focus.
+      for (let i = 0; i < list.children.length; i += 1) {
+        const b = list.children[i];
+        const p = profiles[i];
+        const isSel = p.id === selectedProfile;
+        b.setAttribute('aria-checked', String(isSel));
+        b.tabIndex = isSel || (!selectedProfile && i === 0) ? 0 : -1;
+      }
+      updateRunButton();
+    });
+    return chip;
+  }));
+}
+
+function renderTargets(select, withDefault = false) {
+  const options = targets.map((target) => Object.assign(document.createElement('option'), {
+    value: target.id, textContent: target.detail ? `${target.label} (${target.detail})` : target.label, selected: !withDefault && !!target.default,
+  }));
+  if (withDefault) options.unshift(Object.assign(document.createElement('option'), { value: '', textContent: 'Server default' }));
+  select.replaceChildren(...options);
+}
+
+function updateRunButton() {
+  $('run').disabled = !(currentMemo && selectedProfile && state === 'idle' && isConfigured());
+}
+
+async function runRewrite(memo = currentMemo, profileId = selectedProfile, targetId = $('target').value, replaceIndex = -1) {
+  if (!memo || !profileId || !isConfigured() || state !== 'idle') return;
+  const gen = configGeneration;
+  const profile = profiles.find((p) => p.id === profileId);
+  const pendingEntry = {
+    profile: profileId,
+    profileLabel: profile?.label || profileId,
+    target: targetId,
+    text: 'Rewriting on your server…',
+    state: 'pending',
+  };
+  if (replaceIndex >= 0 && replaceIndex < notebookEntries.length) {
+    notebookEntries[replaceIndex] = pendingEntry;
+    activeOutputIndex = replaceIndex;
+  } else {
+    notebookEntries.push(pendingEntry);
+    activeOutputIndex = notebookEntries.length - 1;
+  }
+  renderNotebook();
+  $('run').disabled = true;
+  void showOnGlasses(`Rewriting as ${pendingEntry.profileLabel}…`);
+  const controller = new AbortController();
+  rewriteAbort = controller;
+  try {
+    const { output } = await api(`/v1/memos/${encodeURIComponent(memo.id)}/process`, {
+      method: 'POST', json: { profile: profileId, target: targetId }, timeoutMs: PROCESS_TIMEOUT_MS, controller,
+    });
+    if (closed || gen !== configGeneration) return;
+    memo.outputs.push(output);
+    const idx = notebookEntries.indexOf(pendingEntry);
+    if (currentMemo?.id === memo.id && idx >= 0) {
+      notebookEntries[idx] = { ...output };
+      activeOutputIndex = idx;
+      renderNotebook();
+    }
+    if (state === 'idle' && currentMemo?.id === memo.id) void showResult(output.text);
+    void loadHistory(gen);
+  } catch (error) {
+    if (closed || gen !== configGeneration || controller.signal.reason === 'reset') return;
+    const idx = notebookEntries.indexOf(pendingEntry);
+    if (currentMemo?.id === memo.id && idx >= 0) {
+      notebookEntries[idx] = {
+        ...pendingEntry,
+        state: 'failed',
+        text: `Rewrite failed. Your transcript is unchanged. ${error.message}`,
+      };
+      activeOutputIndex = idx;
+      renderNotebook();
+    }
+    if (state === 'idle' && currentMemo?.id === memo.id) void showOnGlasses('Rewrite failed\nTranscript is unchanged');
+  } finally {
+    if (rewriteAbort === controller) rewriteAbort = null;
+    if (gen === configGeneration && !closed) {
+      updateRunButton();
+      updateRerunButton();
+    }
+  }
+}
+
+// ---------- history ----------
+
+async function loadHistory(gen = configGeneration) {
+  loadHistoryAbort?.abort('superseded');
+  if (!scribeServer || !isConfigured()) return;
+  const controller = new AbortController();
+  loadHistoryAbort = controller;
+  try {
+    const { memos } = await api('/v1/memos?limit=50', { controller });
+    if (closed || gen !== configGeneration) return;
+    renderHistory(memos || []);
+  } catch (error) {
+    if (closed || gen !== configGeneration || controller.signal.reason === 'superseded' || controller.signal.reason === 'reset') return;
+    $('history-empty').textContent = `Could not load history: ${error.message}`;
+    $('history-empty').hidden = false;
+  } finally {
+    if (loadHistoryAbort === controller) loadHistoryAbort = null;
+  }
+}
+
+function renderHistory(memos) {
+  historyCount = memos.length;
+  updateTabCounts();
+  const list = $('history');
+  list.replaceChildren(...memos.map((memo) => {
+    memo.outputs = memo.outputs || [];
+    const li = document.createElement('li');
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.append(
+      Object.assign(document.createElement('span'), { className: 'h-first', textContent: memoText(memo) }),
+    );
+    if (memo.outputs.length) {
+      const badges = Object.assign(document.createElement('span'), { className: 'h-badges' });
+      const seen = new Set();
+      for (const out of memo.outputs) {
+        const label = out.profileLabel || out.profile;
+        if (!label || seen.has(label)) continue;
+        seen.add(label);
+        badges.append(Object.assign(document.createElement('span'), { className: 'badge', textContent: label }));
+      }
+      summary.append(badges);
+    }
+    summary.append(
+      Object.assign(document.createElement('span'), {
+        className: 'h-meta',
+        textContent: [when(memo.createdAt), memo.durationMs ? clock(memo.durationMs) : '',
+          memo.outputs.length ? `${memo.outputs.length} rewrite${memo.outputs.length > 1 ? 's' : ''}` : 'Original only'].filter(Boolean).join(' · '),
+      }),
+    );
+    const body = Object.assign(document.createElement('div'), { className: 'h-body' });
+    const outputs = Object.assign(document.createElement('ol'), { className: 'outputs' });
+    outputs.append(memo.transcript == null
+      ? Object.assign(document.createElement('li'), { className: 'output failed', textContent: NO_TRANSCRIPT })
+      : outputCard({ profileLabel: 'Original transcript', target: '', text: memo.transcript }),
+      ...memo.outputs.map(outputCard));
+    const actions = Object.assign(document.createElement('div'), { className: 'h-actions' });
+    const openCompose = Object.assign(document.createElement('button'), { type: 'button', className: 'btn-ghost', textContent: 'Open in Compose' });
+    openCompose.disabled = memo.transcript == null;
+    openCompose.addEventListener('click', () => { loadIntoComposeView(memo); showTab('compose'); });
+    const remove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn-ghost danger', textContent: 'Delete' });
+    remove.addEventListener('click', async () => {
+      if (remove.dataset.armed !== 'true') { remove.dataset.armed = 'true'; remove.textContent = 'Confirm delete'; return; }
+      try {
+        await api(`/v1/memos/${encodeURIComponent(memo.id)}`, { method: 'DELETE' });
+        if (currentMemo?.id === memo.id) resetComposeView();
+        toast('Deleted');
+        void loadHistory(configGeneration);
+      } catch (error) { toast(`Delete failed: ${error.message}`); }
+    });
+    actions.append(openCompose, remove);
+    body.append(outputs, actions);
+    details.append(summary, body);
+    li.append(details);
+    return li;
+  }));
+  $('history-empty').textContent = 'No recordings yet.';
+  $('history-empty').hidden = memos.length > 0;
+}
+
+// ---------- profiles ----------
+
+let editing = null;
+
+function renderProfileList() {
+  $('profile-list').replaceChildren(...profiles.map((profile) => {
+    const li = document.createElement('li');
+    const rowBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'profile-row' });
+    const text = document.createElement('span');
+    text.append(
+      Object.assign(document.createElement('span'), { className: 'p-name', textContent: profile.label }),
+      Object.assign(document.createElement('span'), { className: 'p-desc', textContent: profile.description || '' }),
+    );
+    rowBtn.append(text, Object.assign(document.createElement('span'), { className: 'badge', textContent: profile.builtin ? 'Built-in' : 'Custom' }));
+    rowBtn.addEventListener('click', () => openProfileForm(profile));
+    li.append(rowBtn);
+    return li;
+  }));
+}
+
+function openProfileForm(profile = null) {
+  editing = profile;
+  const builtin = !!profile?.builtin;
+  $('form-title').textContent = !profile ? 'New profile' : builtin ? `${profile.label} (built-in — saves as custom copy)` : `Edit ${profile.label}`;
+  $('f-label').value = profile ? (builtin ? `${profile.label} (copy)` : profile.label) : '';
+  $('f-desc').value = profile?.description || '';
+  $('f-prompt').value = profile?.prompt || '';
+  $('f-prompt').readOnly = false; // editable so duplicating a built-in profile can be tailored in one step
+  renderTargets($('f-target'), true);
+  $('f-target').value = profile?.target || '';
+  $('f-save').textContent = builtin ? 'Duplicate as custom' : 'Save';
+  $('f-delete').hidden = !profile || builtin;
+  $('f-delete').dataset.armed = 'false';
+  $('f-delete').textContent = 'Delete';
+  $('profile-form').hidden = false;
+  $('profile-form').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('f-label').focus();
+}
+
+async function saveProfile(event) {
+  event.preventDefault();
+  const payload = { label: $('f-label').value.trim(), description: $('f-desc').value.trim(), prompt: $('f-prompt').value.trim(), target: $('f-target').value || null };
+  if (!payload.label || !payload.prompt) return toast('Name and prompt are required');
+  try {
+    if (editing && !editing.builtin) await api(`/v1/memos/profiles/${encodeURIComponent(editing.id)}`, { method: 'PUT', json: payload });
+    else await api('/v1/memos/profiles', { method: 'POST', json: payload });
+    $('profile-form').hidden = true;
+    toast('Profile saved');
+    await loadProfiles(configGeneration);
+  } catch (error) { toast(`Save failed: ${error.message}`); }
+}
+
+async function deleteProfile() {
+  if (!editing || editing.builtin) return;
+  const button = $('f-delete');
+  if (button.dataset.armed !== 'true') { button.dataset.armed = 'true'; button.textContent = 'Confirm delete'; return; }
+  try {
+    await api(`/v1/memos/profiles/${encodeURIComponent(editing.id)}`, { method: 'DELETE' });
+    $('profile-form').hidden = true;
+    if (selectedProfile === editing.id) selectedProfile = null;
+    editing = null;
+    toast('Profile deleted');
+    await loadProfiles(configGeneration);
+  } catch (error) { toast(`Delete failed: ${error.message}`); }
+  finally { button.dataset.armed = 'false'; button.textContent = 'Delete'; }
+}
+
+function clearServerLists() {
+  profiles = [];
+  targets = [];
+  historyCount = 0;
+  selectedProfile = null;
+  editing = null;
+  scribeServer = false;
+  activeTab = 'compose';
+  $('profile-form').hidden = true;
+  $('profile-list').replaceChildren();
+  $('profile-chips').replaceChildren();
+  $('history').replaceChildren();
+  $('history-empty').textContent = 'No recordings yet.';
+  $('history-empty').hidden = false;
+  for (const button of $('tabs').querySelectorAll('button')) {
+    const isCompose = button.dataset.tab === 'compose';
+    button.setAttribute('aria-selected', String(isCompose));
+    button.tabIndex = isCompose ? 0 : -1;
+  }
+  updateTabCounts();
+}
+
+// Returns 'scribe' | 'basic' | 'error' | 'stale'
+async function loadProfiles(gen = configGeneration) {
+  loadProfilesAbort?.abort('superseded');
+  if (!isConfigured()) {
+    clearServerLists();
+    $('tabs').hidden = true;
+    $('rewrite').hidden = true;
+    return 'error';
+  }
+  const controller = new AbortController();
+  loadProfilesAbort = controller;
+  let status = 'error';
+  try {
+    const [p, t] = await Promise.all([
+      api('/v1/memos/profiles', { timeoutMs: 6000, controller }),
+      api('/v1/memos/targets', { timeoutMs: 6000, controller }),
+    ]);
+    if (closed || gen !== configGeneration) return 'stale';
+    profiles = p?.profiles || [];
+    targets = t?.targets || [];
+    scribeServer = profiles.length > 0 && targets.length > 0;
+    status = scribeServer ? 'scribe' : 'basic';
+    if (!profiles.some((prof) => prof.id === selectedProfile)) selectedProfile = null;
+    updateConnectionChrome('connected');
+  } catch (error) {
+    if (closed || gen !== configGeneration || controller.signal.reason === 'superseded' || controller.signal.reason === 'reset') {
+      return 'stale';
+    }
+    clearServerLists();
+    // 404 indicates a reachable basic-dictation server without Scribe v3 profiles.
+    if (error?.status === 404) {
+      status = 'basic';
+      updateConnectionChrome('connected');
+    } else {
+      status = 'error';
+      updateConnectionChrome('error');
+    }
+  } finally {
+    if (loadProfilesAbort === controller) loadProfilesAbort = null;
+  }
+  if (!scribeServer) {
+    activeTab = 'compose';
+    for (const view of ['compose', 'history', 'profiles']) {
+      $(`view-${view}`).hidden = settingsOpen || view !== 'compose';
+    }
+  }
+  $('tabs').hidden = !scribeServer || settingsOpen;
+  $('rewrite').hidden = !(scribeServer && currentMemo && currentMemo.transcript != null);
+  updateTabCounts();
+  if (scribeServer) {
+    renderProfileChips();
+    renderTargets($('target'));
+    renderProfileList();
+  }
+  updateRunButton();
+  return status;
+}
+
+// ---------- Settings ----------
+
+function setCfgFeedback(message, toneValue = '') {
+  const el = $('cfg-feedback');
+  if (!message) {
+    el.hidden = true;
+    el.textContent = '';
+    el.dataset.tone = '';
+    return;
+  }
+  el.textContent = message;
+  el.dataset.tone = toneValue;
+  el.hidden = false;
+}
+
+function syncKeyBadge() {
+  const hasKey = Boolean(apiKey) && !pendingClearKey;
+  $('cfg-key-badge').hidden = !hasKey;
+  $('cfg-key-clear').hidden = !hasKey;
+  $('cfg-api-key').placeholder = hasKey ? 'Key configured (enter new value to replace)' : 'Optional Bearer token';
+}
+
+function populateSettingsForm() {
+  $('cfg-server-url').value = config.serverUrl;
+  $('cfg-api-key').value = '';
+  $('cfg-remember-key').checked = config.rememberKey;
+  pendingClearKey = false;
+  $('cfg-reset').dataset.armed = 'false';
+  $('cfg-reset').textContent = 'Reset';
+  setCfgFeedback('');
+  syncKeyBadge();
+  applyDisplayPreferences();
+}
+
+function openSettings(open) {
+  settingsOpen = open;
+  $('btn-settings').setAttribute('aria-expanded', String(open));
+  $('view-settings').hidden = !open;
+  $('tabs').hidden = open || !scribeServer;
+  for (const view of ['compose', 'history', 'profiles']) {
+    $(`view-${view}`).hidden = open || view !== activeTab;
+  }
+  if (open) {
+    populateSettingsForm();
+  } else {
+    $('cfg-api-key').value = '';
+    pendingClearKey = false;
+  }
+}
+
+function showTab(name) {
+  activeTab = name;
+  if (settingsOpen) openSettings(false);
+  for (const button of $('tabs').querySelectorAll('button')) {
+    const selected = button.dataset.tab === name;
+    button.setAttribute('aria-selected', String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  }
+  for (const view of ['compose', 'history', 'profiles']) $(`view-${view}`).hidden = view !== name;
+  if (name === 'history') void loadHistory(configGeneration);
+}
+
+function readCandidateSettings() {
+  const urlRes = validateServerUrl($('cfg-server-url').value, { required: true });
+  if (!urlRes.ok) return { ok: false, error: urlRes.error };
+  const keyRes = validateApiKey($('cfg-api-key').value, { label: 'API key' });
+  if (!keyRes.ok) return { ok: false, error: keyRes.error };
+  // Never replay an existing secret across a different origin.
+  const sameOrigin = Boolean(config.serverUrl) && urlOrigin(urlRes.url) === urlOrigin(config.serverUrl);
+  const nextKey = keyRes.key || (pendingClearKey || !sameOrigin ? '' : apiKey);
+  const nextConfig = {
+    ...config,
+    serverUrl: urlRes.url,
+    rememberKey: $('cfg-remember-key').checked,
+  };
+  return { ok: true, config: nextConfig, key: nextKey };
+}
+
+async function testConnection() {
+  const parsed = readCandidateSettings();
+  if (!parsed.ok) return setCfgFeedback(parsed.error, 'bad');
+  $('cfg-test').disabled = true;
+  setCfgFeedback('Testing Scribe server…');
+  try {
+    const [p, t] = await Promise.all([
+      api('/v1/memos/profiles', { timeoutMs: 8000, baseUrl: parsed.config.serverUrl, token: parsed.key }),
+      api('/v1/memos/targets', { timeoutMs: 8000, baseUrl: parsed.config.serverUrl, token: parsed.key }),
+    ]);
+    const pCount = (p?.profiles || []).length;
+    const tCount = (t?.targets || []).length;
+    setCfgFeedback(`Connected (${pCount} profile${pCount === 1 ? '' : 's'}, ${tCount} model target${tCount === 1 ? '' : 's'}).`, 'ok');
+  } catch (error) {
+    setCfgFeedback(`Connection failed: ${error.message}`, 'bad');
+  } finally {
+    $('cfg-test').disabled = false;
+  }
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  const parsed = readCandidateSettings();
+  if (!parsed.ok) return setCfgFeedback(parsed.error, 'bad');
+  $('cfg-save').disabled = true;
+  try {
+    userMutatedSettings = true;
+    const urlChanged = parsed.config.serverUrl !== config.serverUrl;
+    const keyChanged = parsed.key !== apiKey;
+    const needsReconnect = urlChanged || keyChanged || !scribeServer;
+    let gen = configGeneration;
+
+    if (needsReconnect) {
+      configGeneration += 1;
+      gen = configGeneration;
+      await teardownActiveWork();
+    }
+
+    config = parsed.config;
+    apiKey = parsed.key;
+    pendingClearKey = false;
+    $('cfg-api-key').value = '';
+
+    const cfgSaved = await storageSet(CONFIG_STORAGE_KEY, config);
+    let keyPersistOk = true;
+    if (config.rememberKey && apiKey) keyPersistOk = await storageSet(KEY_STORAGE_KEY, apiKey);
+    else keyPersistOk = await storageRemove(KEY_STORAGE_KEY);
+    if (closed || gen !== configGeneration) return;
+
+    if (urlChanged) {
+      clearServerLists();
+      resetComposeView({ updateGlasses: false });
+    }
+    $('setup-banner').hidden = true;
+    updateConnectionChrome();
+
+    if (!needsReconnect) {
+      openSettings(false);
+      toast(!cfgSaved || !keyPersistOk ? 'Saved for this session (storage unavailable)' : 'Settings saved');
+      return;
+    }
+
+    // Load server state before leaving Settings so a recording can't race with loadProfiles().
+    setState('connecting', 'Connecting to server…', 'connecting');
+    const status = await loadProfiles(gen);
+    if (closed || gen !== configGeneration || status === 'stale') return;
+
+    openSettings(false);
+    if (!cfgSaved || !keyPersistOk) {
+      toast('Connected (storage unavailable — active for this session)');
+    } else {
+      toast('Settings saved');
+    }
+
+    if (status === 'scribe') {
+      void loadHistory(gen);
+      setState('idle', 'Tap the mic or press the glasses button.');
+      void showReady();
+    } else if (status === 'basic') {
+      setState('idle', 'Connected for voice dictation.');
+      void showReady();
+    } else {
+      setState('idle', 'Could not reach server. Check Settings.', 'error');
+      void showOnGlasses('Server unreachable\nCheck Settings on phone');
+    }
+  } finally {
+    $('cfg-save').disabled = false;
+  }
+}
+
+async function resetSettings() {
+  const button = $('cfg-reset');
+  if (button.dataset.armed !== 'true') {
+    button.dataset.armed = 'true';
+    button.textContent = 'Confirm reset';
+    return;
+  }
+  userMutatedSettings = true;
+  configGeneration += 1;
+  await teardownActiveWork();
+  config = normalizeConfig({ textScale: config.textScale, ruledPaper: config.ruledPaper });
+  apiKey = '';
+  hudRetryCount = 0;
+  clearHudRetry();
+  clearServerLists();
+  await Promise.all([storageSet(CONFIG_STORAGE_KEY, config), storageRemove(KEY_STORAGE_KEY)]);
+  resetComposeView({ updateGlasses: false });
+  updateConnectionChrome();
+  $('setup-banner').hidden = false;
+  $('tabs').hidden = true;
+  setState('idle', 'Configure your Anvil Scribe server in Settings.', 'unconfigured');
+  void showOnGlasses('Anvil Scribe\nOpen Settings on phone\nto connect your server');
+  populateSettingsForm();
+  toast('Server disconnected');
+}
+
+// ---------- glasses button ----------
+
+function onGlassesButton(action) {
+  if (!isConfigured() || settingsOpen) return;
+  if (state === 'recording') {
+    if (action === 'single') void toggleRecording();
+    if (action === 'double') void cancelRecording();
+    return;
+  }
+  if (state !== 'idle') return;
+  if (!glassesOpen) return void (action === 'single' && showReady());
+  if (action === 'long') return void closeGlasses();
+  if (pager) {
+    if (action === 'single' && pager.index + 1 < pager.pages.length) return void showPage(pager.index + 1);
+    if (action === 'single') return void showReady();
+    if (action === 'double' && pager.index > 0) return void showPage(pager.index - 1);
+    return;
+  }
+  if (action === 'single') return void toggleRecording();
+  if (action === 'double') void showLatestOnGlasses();
+}
+
+function showPage(index) {
+  pager.index = index;
+  return showOnGlasses(pageText(pager.pages, index), true);
+}
+
+function showReady() {
+  return showOnGlasses('Scribe ready\nPress: record\nDouble-press: latest result\nHold: close');
+}
+
+async function closeGlasses() {
+  pager = null;
+  glassesOpen = false;
+  pageCreated = false;
+  hudQueued = null;
+  hudRetryCount = 0;
+  clearHudRetry();
+  try {
+    await gm.display.closePage();
+  } catch (error) {
+    console.warn('glasses close failed', error);
+  }
+}
+
+async function showLatestOnGlasses() {
+  if (!isConfigured() || !glassesOpen || state !== 'idle') return;
+  const gen = configGeneration;
+  let memo = currentMemo;
+  if (!memo && scribeServer) memo = (await api('/v1/memos?limit=1').catch(() => null))?.memos?.[0];
+  if (closed || gen !== configGeneration || !isConfigured() || !glassesOpen || state !== 'idle') return;
+  void (memo ? showResult(memoText(memo)) : showOnGlasses('Nothing yet\nPress: record\nHold: close'));
+}
+
+// ---------- keyboard arrow navigation helper ----------
+
+function wireArrowNav(container, selector) {
+  container.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+    const buttons = [...container.querySelectorAll(selector)];
+    const idx = buttons.indexOf(document.activeElement);
+    if (idx < 0 || buttons.length < 2) return;
+    event.preventDefault();
+    const next = buttons[(idx + (event.key === 'ArrowRight' ? 1 : buttons.length - 1)) % buttons.length];
+    next.focus();
+    next.click();
+  });
+}
+
+// ---------- wiring ----------
+
+$('btn-settings').addEventListener('click', () => openSettings(!settingsOpen));
+$('btn-settings-back').addEventListener('click', () => openSettings(false));
+$('btn-open-setup').addEventListener('click', () => openSettings(true));
+$('settings-form').addEventListener('submit', (event) => void saveSettings(event));
+$('cfg-test').addEventListener('click', () => void testConnection());
+$('cfg-reset').addEventListener('click', () => void resetSettings());
+$('cfg-key-clear').addEventListener('click', () => {
+  pendingClearKey = true;
+  $('cfg-api-key').value = '';
+  syncKeyBadge();
+  setCfgFeedback('API key will be removed when you tap Save & connect.');
+});
+
+for (const button of $('cfg-text-scale').querySelectorAll('button')) {
+  button.addEventListener('click', () => {
+    config = { ...config, textScale: button.dataset.scale };
+    applyDisplayPreferences();
+    void storageSet(CONFIG_STORAGE_KEY, config);
+  });
+}
+$('cfg-ruled-paper').addEventListener('change', () => {
+  config = { ...config, ruledPaper: $('cfg-ruled-paper').checked };
+  applyDisplayPreferences();
+  void storageSet(CONFIG_STORAGE_KEY, config);
+});
+
+wireArrowNav($('tabs'), 'button[role="tab"]');
+wireArrowNav($('notebook-tabs'), 'button[role="tab"]');
+wireArrowNav($('profile-chips'), 'button[role="radio"]');
+wireArrowNav($('cfg-text-scale'), 'button[role="radio"]');
+
+$('record').addEventListener('click', () => void toggleRecording());
+$('new-memo').addEventListener('click', () => resetComposeView());
+$('history-new-memo').addEventListener('click', () => { resetComposeView(); showTab('compose'); });
+$('retry').addEventListener('click', () => {
+  if (pendingUpload && state === 'idle' && isConfigured()) {
+    void upload(pendingUpload.ogg, pendingUpload.durationMs, pendingUpload.droppedFrames || 0);
+  }
+});
+$('copy-raw').addEventListener('click', () => currentMemo && void copyText(currentMemo.transcript, 'transcript'));
+$('share-raw').addEventListener('click', () => currentMemo && void shareText(currentMemo.transcript, 'Anvil Scribe transcript'));
+$('run').addEventListener('click', () => void runRewrite());
+
+$('nb-copy').addEventListener('click', () => {
+  const entry = notebookEntries[activeOutputIndex];
+  if (entry?.text) void copyText(entry.text, entry.profileLabel || 'rewrite');
+});
+$('nb-share').addEventListener('click', () => {
+  const entry = notebookEntries[activeOutputIndex];
+  if (entry?.text) void shareText(entry.text, entry.profileLabel || 'Anvil Scribe');
+});
+$('nb-hud').addEventListener('click', () => {
+  const entry = notebookEntries[activeOutputIndex];
+  if (entry?.text) { void showResult(entry.text); toast('Shown on glasses'); }
+});
+$('nb-rerun').addEventListener('click', () => {
+  const entry = notebookEntries[activeOutputIndex];
+  if (currentMemo && entry?.profile && state === 'idle') {
+    const replaceIdx = entry.state === 'failed' ? activeOutputIndex : -1;
+    void runRewrite(currentMemo, entry.profile, entry.target || $('target').value, replaceIdx);
+  }
+});
+
+for (const button of $('tabs').querySelectorAll('button')) button.addEventListener('click', () => showTab(button.dataset.tab));
+$('new-profile').addEventListener('click', () => openProfileForm(null));
+$('profile-form').addEventListener('submit', saveProfile);
+$('f-cancel').addEventListener('click', () => { $('profile-form').hidden = true; });
+$('f-delete').addEventListener('click', () => void deleteProfile());
+
+$('copy-done').addEventListener('click', () => closeCopySheet());
+$('copy-sheet').addEventListener('click', (event) => {
+  if (event.target === $('copy-sheet')) closeCopySheet();
+});
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !$('copy-sheet').hidden) {
+    event.preventDefault();
+    closeCopySheet();
+  }
+});
+
+function handleLifecycle(nextState) {
+  lifecycleState = nextState;
+  if (nextState !== 'running') {
+    clearHudRetry();
+    previewAbort?.abort('suspended');
+    previewAbort = null;
+    stopTimers();
+    if (state === 'starting') {
+      captureToken += 1;
+      cancelled = true;
+      setState('idle', isConfigured() ? 'Tap the mic or press the glasses button.' : 'Configure your Anvil Scribe server in Settings.', isConfigured() ? 'idle' : 'unconfigured');
+    } else if (state === 'recording' && capture) {
+      void stopRecording();
+    }
+  } else if (state === 'recording' && capture) {
+    if (!clockTimer) clockTimer = setInterval(() => { $('timer').textContent = clock(Date.now() - startedAt); }, 250);
+    if (!previewTimer) previewTimer = setInterval(() => void preview(), PREVIEW_EVERY_MS);
+  }
+}
+
+async function start() {
+  try {
+    await gm.ready();
+    const capabilities = await gm.runtime.getCapabilities();
+    storageAvailable = capabilities?.storage !== false;
+    if (!capabilities?.audio) {
+      setState('idle', 'This host has no glasses microphone capability.', 'error');
+      $('record').disabled = true;
+      return;
+    }
+
+    // Hydrate saved config & optional key BEFORE subscribing to device.connection so
+    // configured boots do not flash the "Open Settings" prompt on the glasses.
+    const savedCfg = await storageGet(CONFIG_STORAGE_KEY);
+    if (!userMutatedSettings) {
+      config = normalizeConfig(savedCfg);
+      if (config.rememberKey) {
+        const savedKey = await storageGet(KEY_STORAGE_KEY);
+        const keyRes = validateApiKey(typeof savedKey === 'string' ? savedKey : '');
+        apiKey = keyRes.ok ? keyRes.key : '';
+      } else {
+        void storageRemove(KEY_STORAGE_KEY);
+      }
+    }
+    applyDisplayPreferences();
+    updateConnectionChrome();
+
+    sdkUnsubs.push(gm.on('device.button', (event) => onGlassesButton(event.action)));
+    sdkUnsubs.push(gm.on('device.connection', (event) => {
+      const connected = event.connected === true;
+      pageCreated = false;
+      hudRetryCount = 0;
+      clearHudRetry();
+      showGlassesConnection(connected);
+      if (!connected && state === 'starting') {
+        captureToken += 1;
+        cancelled = true;
+        setState('idle', 'Glasses disconnected.', 'error');
+      } else if (!connected && state === 'recording') {
+        void stopRecording();
+      }
+      if (connected && glassesOpen) {
+        if (lastHud) void showOnGlasses(lastHud.text, lastHud.paging);
+        else if (isConfigured()) void showReady();
+        else void showOnGlasses('Anvil Scribe\nOpen Settings on phone\nto connect your server');
+      }
+    }));
+    sdkUnsubs.push(gm.on('runtime.lifecycleChanged', ({ state: nextState }) => handleLifecycle(nextState)));
+    try {
+      const sub = await gm.device.subscribeEvents(['button', 'connection']);
+      deviceSubId = sub?.subscriptionId ?? null;
+    } catch (error) {
+      console.warn('device.subscribeEvents failed', error);
+    }
+    try { showGlassesConnection((await gm.device.getInfo()).connected === true); } catch { showGlassesConnection(null); }
+    try { handleLifecycle((await gm.runtime.getLifecycleState()).state); } catch {}
+
+    if (!isConfigured()) {
+      $('setup-banner').hidden = false;
+      setState('idle', 'Configure your Anvil Scribe server in Settings.', 'unconfigured');
+      void showOnGlasses('Anvil Scribe\nOpen Settings on phone\nto connect your server');
+      return;
+    }
+
+    $('setup-banner').hidden = true;
+    const gen = configGeneration;
+    const status = await loadProfiles(gen);
+    if (closed || gen !== configGeneration || status === 'stale') return;
+    if (status === 'scribe') {
+      void loadHistory(gen);
+      setState('idle', 'Tap the mic or press the glasses button.');
+      void showReady();
+    } else if (status === 'basic') {
+      setState('idle', 'Connected for voice dictation.');
+      void showReady();
+    } else {
+      setState('idle', 'Could not reach server. Check Settings.', 'error');
+      void showOnGlasses('Server unreachable\nCheck Settings on phone');
+    }
+  } catch (error) {
+    setState('idle', `${error.code || 'ERROR'}: ${error.message || String(error)}. Check permissions, then reload.`, 'error');
+    $('record').disabled = true;
+  }
+}
+
+window.addEventListener('pagehide', () => {
+  closed = true;
+  captureToken += 1;
+  clearHudRetry();
+  stopTimers();
+  previewAbort?.abort('close');
+  uploadAbort?.abort('close');
+  loadProfilesAbort?.abort('close');
+  loadHistoryAbort?.abort('close');
+  rewriteAbort?.abort('close');
+  if (capture) void capture.stop().catch(() => {});
+  capture = null;
+  apiKey = '';
+  $('cfg-api-key').value = '';
+  for (const unsub of sdkUnsubs.reverse()) {
+    try { unsub?.(); } catch {}
+  }
+  if (deviceSubId && gm.device?.unsubscribeEvents) {
+    void gm.device.unsubscribeEvents(deviceSubId).catch(() => {});
+  }
+  gm.close();
+});
+void start();
