@@ -21,7 +21,7 @@ The desktop app opens offline using built-in synthetic fixtures so you can try C
 
 The fastest way to deploy the full backend is Docker Compose (`deploy/docker-compose.yml`), which runs both the **real-time STT/LLM router** and the **Anvil Scribe v3 server** with `ffmpeg` preinstalled:
 
-1. Copy [deploy/router.example.toml](../deploy/router.example.toml) and [deploy/env.example](../deploy/env.example) into a private directory outside the repository (such as `~/.config/anvil-scribe/` with `chmod 700` on the directory and `chmod 600` on `runtime.env`).
+1. Copy [router.example.toml](https://github.com/fakoli/anvil-scribe/blob/main/deploy/router.example.toml) and [env.example](https://github.com/fakoli/anvil-scribe/blob/main/deploy/env.example) into a private directory outside the repository (such as `~/.config/anvil-scribe/` with `chmod 700` on the directory and `chmod 600` on `runtime.env`).
 2. Edit `~/.config/anvil-scribe/router.toml` to point at your OpenAI-compatible STT server (`/v1/audio/transcriptions`, such as Parakeet, Whisper, or Faster-Whisper) and LLM server (`/v1/chat/completions`, such as Ollama, vLLM, or llama.cpp), and generate strong random tokens for `runtime.env`:
    ```sh
    openssl rand -hex 32

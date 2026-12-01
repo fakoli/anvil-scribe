@@ -1,6 +1,28 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" alt="Anvil Scribe logo" width="128">
+
 # Anvil Scribe
 
-Record-first dictation studio, standalone backend with real-time STT/LLM routing, and MemoMind One smart-glasses companion plugin.
+**Record-first dictation studio, standalone backend with real-time STT/LLM routing, and MemoMind One smart-glasses companion plugin.**
+
+[![Source checks](https://github.com/fakoli/anvil-scribe/actions/workflows/checks.yml/badge.svg)](https://github.com/fakoli/anvil-scribe/actions/workflows/checks.yml)
+[![Docs](https://github.com/fakoli/anvil-scribe/actions/workflows/docs.yml/badge.svg)](https://github.com/fakoli/anvil-scribe/actions/workflows/docs.yml)
+[![Docs Site](https://img.shields.io/badge/docs-fakoli.github.io%2Fanvil--scribe-b89a65?logo=materialformkdocs&logoColor=white)](https://fakoli.github.io/anvil-scribe/)
+[![License: All Rights Reserved](https://img.shields.io/badge/license-All%20Rights%20Reserved-444444.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/desktop-Rust%20%2B%20gpui-dea584?logo=rust&logoColor=white)](Cargo.toml)
+[![Python 3.11+](https://img.shields.io/badge/server-Python%203.11%2B%20stdlib-3776ab?logo=python&logoColor=white)](server/pyproject.toml)
+[![MemoMind One](https://img.shields.io/badge/MemoMind%20One-v0.7.0-111111)](memomind/manifest.json)
+
+[Documentation](https://fakoli.github.io/anvil-scribe/) ·
+[Getting Started](docs/getting-started.md) ·
+[Deployment](docs/deployment.md) ·
+[MemoMind Plugin](docs/memomind-plugin.md) ·
+[API Reference](docs/api.md)
+
+</div>
+
+---
 
 - **Desktop Studio (`src/`):** Cross-platform GPU-accelerated native app built with Rust and Zed's [`gpui`](https://gpui.rs) framework (Metal on macOS, Vulkan/Blade on Linux, DirectX on Windows).
 - **Standalone Backend & Real-Time Router (`server/`, `deploy/`):** Zero-dependency Python 3.11+ Scribe v3 API server and explicit STT/LLM capability router. Deploy everything with Docker Compose against any OpenAI-compatible speech-to-text (Parakeet, Whisper, Faster-Whisper, Speaches) and LLM backend (Ollama, vLLM, llama.cpp, SGLang, or an Anvil Serving gateway).

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Anvil Scribe logo">
+  <defs>
+    <radialGradient id="scribe-bg" cx="35%" cy="22%" r="85%">
+      <stop offset="0%" stop-color="#252320"/>
+      <stop offset="60%" stop-color="#141311"/>
+      <stop offset="100%" stop-color="#0b0b0a"/>
+    </radialGradient>
+    <linearGradient id="scribe-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e5cc97"/>
+      <stop offset="50%" stop-color="#b89a65"/>
+      <stop offset="100%" stop-color="#6e562e"/>
+    </linearGradient>
+    <linearGradient id="scribe-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f3dfae"/>
+      <stop offset="48%" stop-color="#c9a86b"/>
+      <stop offset="100%" stop-color="#8b6d3b"/>
+    </linearGradient>
+    <linearGradient id="scribe-ivory" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fdfcf8"/>
+      <stop offset="100%" stop-color="#e8dec6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle badge -->
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#scribe-bg)" stroke="url(#scribe-rim)" stroke-width="3.5"/>
+  <rect x="18" y="18" width="220" height="220" rx="46" fill="none" stroke="#d4b67c" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <!-- Voice waveform transitioning into an editorial nib above the anvil -->
+  <g stroke-linecap="round">
+    <line x1="68" y1="92" x2="68" y2="108" stroke="#b89a65" stroke-width="6.5" opacity="0.72"/>
+    <line x1="88" y1="78" x2="88" y2="112" stroke="#d4b67c" stroke-width="6.5" opacity="0.9"/>
+    <line x1="168" y1="78" x2="168" y2="112" stroke="#d4b67c" stroke-width="6.5" opacity="0.9"/>
+    <line x1="188" y1="92" x2="188" y2="108" stroke="#b89a65" stroke-width="6.5" opacity="0.72"/>
+  </g>
+
+  <!-- Central editorial pen nib -->
+  <path d="M128 46 L151 86 L140 114 L116 114 L105 86 Z" fill="url(#scribe-ivory)"/>
+  <line x1="128" y1="48" x2="128" y2="85" stroke="#141311" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="128" cy="87" r="4.6" fill="#141311"/>
+  <rect x="113" y="112" width="30" height="5.5" rx="2.75" fill="url(#scribe-gold)"/>
+
+  <!-- Precision geometric Anvil -->
+  <path d="M48 134 C58 134 74 134 86 134 L182 134 C194 134 205 137 212 143 C200 154 185 161 168 162 L156 162 C152 170 155 180 165 187 L174 193 C177 195 176 200 172 200 L84 200 C80 200 79 195 82 193 L91 187 C101 180 104 170 100 162 L88 162 C68 161 54 151 44 138 C42 135.5 44.5 134 48 134 Z" fill="url(#scribe-gold)"/>
+
+  <!-- Crisp top highlight on anvil face -->
+  <path d="M84 138.5 L182 138.5" stroke="#fdfcf8" stroke-opacity="0.55" stroke-width="2.5" stroke-linecap="round"/>
+  <!-- Subtle base plinth shadow line -->
+  <rect x="78" y="205" width="100" height="4.5" rx="2.25" fill="#b89a65" opacity="0.32"/>
+</svg>

@@ -20,8 +20,8 @@ If you already operate an **Anvil Serving** gateway, you can skip the bundled `r
 
 ## Option A: Docker Compose (Recommended)
 
-1. Copy [deploy/router.example.toml](../deploy/router.example.toml) (and optionally [deploy/scribe.example.toml](../deploy/scribe.example.toml)) into a private directory outside the repository (for example `~/.config/anvil-scribe/`) and point `[router.audio_routes.stt-fast]` at your STT backend and `[router.chat_routes.*]` at your LLM backend(s).
-2. Create an untracked `runtime.env` (`chmod 600`) in that same directory based on [deploy/env.example](../deploy/env.example) with strong random `SCRIBE_ROUTER_TOKEN` and `SCRIBE_CLIENT_TOKEN` values.
+1. Copy [router.example.toml](https://github.com/fakoli/anvil-scribe/blob/main/deploy/router.example.toml) (and optionally [scribe.example.toml](https://github.com/fakoli/anvil-scribe/blob/main/deploy/scribe.example.toml)) into a private directory outside the repository (for example `~/.config/anvil-scribe/`) and point `[router.audio_routes.stt-fast]` at your STT backend and `[router.chat_routes.*]` at your LLM backend(s).
+2. Create an untracked `runtime.env` (`chmod 600`) in that same directory based on [env.example](https://github.com/fakoli/anvil-scribe/blob/main/deploy/env.example) with strong random `SCRIBE_ROUTER_TOKEN` and `SCRIBE_CLIENT_TOKEN` values.
 3. Start the stack (pass `SCRIBE_ROUTER_CONFIG` / `SCRIBE_CONFIG` to mount your private copies):
    ```sh
    SCRIBE_ROUTER_CONFIG=~/.config/anvil-scribe/router.toml \
