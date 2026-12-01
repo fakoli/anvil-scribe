@@ -66,7 +66,7 @@ MAX_TERM_CHARS = 48
 # this allowlist first, then the file.
 ALLOWED_ROOT_FILES = {
     '.gitignore', 'AGENTS.md', 'CONTRIBUTING.md', 'Cargo.lock', 'Cargo.toml',
-    'LICENSE', 'PUBLIC_BOUNDARY.md', 'README.md', 'SECURITY.md',
+    'LICENSE', 'PUBLIC_BOUNDARY.md', 'README.md', 'SECURITY.md', 'mkdocs.yml',
 }
 ALLOWED_FILES = {
     'tools/bundle_macos.sh', 'tools/check_public_boundary.py', 'tools/check_repository.py',
@@ -91,7 +91,7 @@ ANY_LEVEL_DENIED = {'private', 'datasets'}
 SECRET_FILE_NAMES = {'.npmrc', '.netrc', '.pypirc', '.envrc', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519'}
 
 # Generated outputs or user-populated third-party SDK artifacts a file may name although not tracked.
-GENERATED = ('target/', 'dist/', 'memomind/vendor/')
+GENERATED = ('target/', 'dist/', 'site/', 'memomind/vendor/')
 # Bases a reference may be relative to, besides the referring file's folder.
 POINTER_BASES = ('', 'src')
 POINTER_SUFFIXES = ('.md', '.rs', '.py', '.yml', '.yaml', '.sh', '.toml', '.json', '.txt')
