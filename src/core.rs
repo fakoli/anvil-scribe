@@ -2321,17 +2321,27 @@ impl WorkspaceState {
 
     /// Sets the app-level default model target in Settings.
     pub fn select_default_target(&mut self, target_id: &str) {
-        if self.find_target(target_id).is_none() {
+        self.set_default_target(target_id, false);
+    }
+
+    /// Restores a persisted app default before a remote target catalog is hydrated.
+    pub fn restore_default_target(&mut self, target_id: &str) {
+        self.set_default_target(target_id, true);
+    }
+
+    fn set_default_target(&mut self, target_id: &str, allow_unavailable: bool) {
+        let trimmed = target_id.trim();
+        if trimmed.is_empty() || (!allow_unavailable && self.find_target(trimmed).is_none()) {
             return;
         }
-        self.settings.default_target_id = target_id.to_string();
+        self.settings.default_target_id = trimmed.to_string();
         let active_profile_id = self.active_memo().selected_profile_id.clone();
         let active_has_own_default = self
             .find_profile(&active_profile_id)
             .and_then(|p| p.default_target)
             .is_some();
         if !active_has_own_default {
-            self.compose_target_id = target_id.to_string();
+            self.compose_target_id = self.default_target().id;
         }
         self.last_error = None;
     }
@@ -2488,6 +2498,67 @@ mod tests {
         assert!(ws.update_custom_profile("email", "Hack", "d", "p", None).is_err());
         assert!(ws.delete_custom_profile("email").is_err());
         assert!(ws.last_error.is_some());
+    }
+
+    #[test]
+    fn persisted_remote_default_waits_for_hydration_and_falls_back_when_absent() {
+        let remote_target = |id: &str| ModelTarget {
+            id: id.into(),
+            label: format!("Target {id}"),
+            detail: "Remote target".into(),
+            model: format!("model-{id}"),
+            provider: ModelProvider::AnvilServing,
+            endpoint_url: String::new(),
+            credential_ref: String::new(),
+            builtin: false,
+        };
+
+        let mut ws = WorkspaceState::new(100);
+        ws.builtin_default_targets
+            .insert("email".into(), "profile-target".into());
+        ws.select_profile("email", 101);
+        ws.restore_default_target("app-target");
+
+        // A cold launch has not fetched remote targets, so retain the setting
+        // while Compose uses its ordinary local fallback.
+        assert_eq!(ws.settings.default_target_id, "app-target");
+        assert_eq!(ws.compose_target().id, DEFAULT_TARGET_ID);
+
+        let email = ScribeProfile {
+            id: "email".into(),
+            label: "Email".into(),
+            description: String::new(),
+            prompt: String::new(),
+            builtin: true,
+            default_target: Some("profile-target".into()),
+        };
+        ws.apply_remote_sync(
+            "https://example.test".into(),
+            vec![remote_target("app-target"), remote_target("profile-target")],
+            vec![email],
+            Vec::new(),
+            102,
+        );
+
+        // The remembered app default resolves after hydration, while the
+        // profile target remains stronger and a per-turn selection still wins.
+        assert_eq!(ws.settings.default_target_id, "app-target");
+        ws.select_profile("email", 103);
+        assert_eq!(ws.compose_target().id, "profile-target");
+        ws.select_compose_target("app-target");
+        assert_eq!(ws.compose_target().id, "app-target");
+
+        let mut unavailable = WorkspaceState::new(200);
+        unavailable.restore_default_target("missing-target");
+        unavailable.apply_remote_sync(
+            "https://example.test".into(),
+            vec![remote_target("available-target")],
+            Vec::new(),
+            Vec::new(),
+            201,
+        );
+        assert_eq!(unavailable.settings.default_target_id, "available-target");
+        assert_eq!(unavailable.compose_target().id, "available-target");
     }
 
     #[test]

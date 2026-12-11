@@ -15,11 +15,12 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use chrono::DateTime;
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use url::{Host, Url};
 
 use crate::core::{
@@ -31,6 +32,35 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const STANDARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROCESS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireTimestamp {
+    Integer(u64),
+    Iso8601(String),
+}
+
+fn deserialize_timestamp_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<WireTimestamp>::deserialize(deserializer)?;
+    match value {
+        None => Ok(0),
+        Some(WireTimestamp::Integer(value)) => Ok(value),
+        Some(WireTimestamp::Iso8601(value)) => DateTime::parse_from_rfc3339(&value)
+            .ok()
+            .and_then(|timestamp| u64::try_from(timestamp.timestamp_millis()).ok())
+            .ok_or_else(|| serde::de::Error::custom("invalid timestamp")),
+    }
+}
+
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Content-free error taxonomy for Anvil Scribe v3 HTTP operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +184,11 @@ pub struct RemoteTarget {
     pub label: String,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub default: bool,
+    /// Optional server display/routing identity. Older Scribe v3 catalogs deliberately
+    /// publish only a public target ID, label, detail, and default flag.
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub provider: String,
@@ -172,6 +207,11 @@ impl RemoteTarget {
         } else {
             ModelProvider::AnvilServing
         };
+        let model = if self.model.trim().is_empty() {
+            self.id.clone()
+        } else {
+            self.model
+        };
         ModelTarget {
             id: self.id,
             label: self.label,
@@ -180,7 +220,10 @@ impl RemoteTarget {
             } else {
                 self.detail
             },
-            model: self.model,
+            // A target ID is the public routing handle in the minimal v3 catalog.
+            // Preserve an explicit server model when supplied, otherwise use that
+            // handle for the UI identity and process request.
+            model,
             provider,
             endpoint_url: self.endpoint_url,
             credential_ref: self.credential_ref,
@@ -198,7 +241,7 @@ pub struct RemoteProfile {
     pub prompt: String,
     #[serde(default)]
     pub builtin: bool,
-    #[serde(default)]
+    #[serde(default, alias = "target")]
     pub default_target: Option<String>,
 }
 
@@ -221,27 +264,34 @@ pub struct RemoteOutput {
     #[serde(default)]
     pub job_id: String,
     #[serde(default)]
+    #[serde(alias = "profile")]
     pub profile_id: String,
     #[serde(default)]
+    #[serde(alias = "profileLabel")]
     pub profile_label: String,
     #[serde(default)]
+    #[serde(alias = "target")]
     pub target_id: String,
     #[serde(default)]
+    #[serde(alias = "targetLabel")]
     pub target_label: String,
     #[serde(default)]
+    #[serde(alias = "targetModel")]
     pub target_model: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub mode: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub steering: String,
     pub text: String,
     #[serde(default)]
+    #[serde(alias = "transcriptRevision")]
     pub source_revision: u64,
     #[serde(default)]
+    #[serde(alias = "steeringRevision")]
     pub steering_revision: u64,
-    #[serde(default)]
+    #[serde(default, rename = "createdAt", alias = "created_at", deserialize_with = "deserialize_timestamp_ms")]
     pub created_at: u64,
 }
 
@@ -338,20 +388,23 @@ pub struct RemoteMemo {
     #[serde(default)]
     pub origin: String,
     #[serde(default)]
+    #[serde(alias = "trainingPolicy")]
     pub training_policy: String,
-    #[serde(default)]
+    #[serde(default, rename = "createdAt", alias = "created_at", deserialize_with = "deserialize_timestamp_ms")]
     pub created_at: u64,
-    #[serde(default)]
+    #[serde(default, rename = "updatedAt", alias = "updated_at", deserialize_with = "deserialize_timestamp_ms")]
     pub updated_at: u64,
-    #[serde(default)]
+    #[serde(default, alias = "rawTranscript", deserialize_with = "deserialize_nullable_string")]
     pub raw_transcript: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub transcript: String,
     #[serde(default)]
     pub steering: String,
     #[serde(default)]
+    #[serde(alias = "selectedProfileId")]
     pub selected_profile_id: String,
     #[serde(default)]
+    #[serde(alias = "transcriptRevision")]
     pub revision: u64,
     #[serde(default)]
     pub outputs: Vec<RemoteOutput>,
@@ -426,6 +479,7 @@ pub struct RemoteMemoPage {
     #[serde(default)]
     pub memos: Vec<RemoteMemo>,
     #[serde(default)]
+    #[serde(alias = "next")]
     pub next_before: Option<String>,
     #[serde(default)]
     pub has_more: bool,
@@ -461,6 +515,36 @@ enum ProfilesEnvelope {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+enum ProfileEnvelope {
+    Wrapped { profile: RemoteProfile },
+    Bare(RemoteProfile),
+}
+
+impl ProfileEnvelope {
+    fn into_profile(self) -> RemoteProfile {
+        match self {
+            Self::Wrapped { profile } | Self::Bare(profile) => profile,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OutputEnvelope {
+    Wrapped { output: RemoteOutput },
+    Bare(RemoteOutput),
+}
+
+impl OutputEnvelope {
+    fn into_output(self) -> RemoteOutput {
+        match self {
+            Self::Wrapped { output } | Self::Bare(output) => output,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
 enum MemosEnvelope {
     Page(RemoteMemoPage),
     List(Vec<RemoteMemo>),
@@ -470,11 +554,29 @@ enum MemosEnvelope {
 struct JobStatusDto {
     status: String,
     #[serde(default)]
+    #[serde(alias = "outputId")]
     output_id: Option<String>,
     #[serde(default)]
     output: Option<RemoteOutput>,
     #[serde(default)]
-    error_status: Option<String>,
+    #[serde(alias = "errorStatus")]
+    error_status: Option<WireErrorStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireErrorStatus {
+    Code(u16),
+    Text(String),
+}
+
+impl WireErrorStatus {
+    fn into_status(self) -> String {
+        match self {
+            Self::Code(code) => code.to_string(),
+            Self::Text(status) => status,
+        }
+    }
 }
 
 fn parse_memo_origin(raw: &str) -> MemoOrigin {
@@ -743,10 +845,14 @@ impl ScribeClient {
     pub fn list_targets(&self) -> Result<Vec<RemoteTarget>, ScribeError> {
         let url = self.endpoint(&["v1", "memos", "targets"])?;
         let env: TargetsEnvelope = self.send_json(self.standard_client.get(url), false)?;
-        Ok(match env {
+        let mut targets = match env {
             TargetsEnvelope::Wrapped { targets } => targets,
             TargetsEnvelope::List(targets) => targets,
-        })
+        };
+        // Hydration falls back to the first target when a persisted selection
+        // is unavailable, so retain the catalog's declared preference.
+        targets.sort_by_key(|target| !target.default);
+        Ok(targets)
     }
 
     /// `GET /v1/memos/profiles`
@@ -772,10 +878,11 @@ impl ScribeClient {
             label: &'a str,
             description: &'a str,
             prompt: &'a str,
+            #[serde(rename = "target")]
             default_target: Option<&'a str>,
         }
         let url = self.endpoint(&["v1", "memos", "profiles"])?;
-        self.send_json(
+        self.send_json::<ProfileEnvelope>(
             self.standard_client
                 .post(url)
                 .header(CONTENT_TYPE, "application/json")
@@ -787,6 +894,7 @@ impl ScribeClient {
                 }),
             false,
         )
+        .map(ProfileEnvelope::into_profile)
     }
 
     /// `PUT /v1/memos/profiles/{id}`
@@ -803,10 +911,11 @@ impl ScribeClient {
             label: &'a str,
             description: &'a str,
             prompt: &'a str,
+            #[serde(rename = "target")]
             default_target: Option<&'a str>,
         }
         let url = self.endpoint(&["v1", "memos", "profiles", id])?;
-        self.send_json(
+        self.send_json::<ProfileEnvelope>(
             self.standard_client
                 .put(url)
                 .header(CONTENT_TYPE, "application/json")
@@ -818,6 +927,7 @@ impl ScribeClient {
                 }),
             false,
         )
+        .map(ProfileEnvelope::into_profile)
     }
 
     /// `DELETE /v1/memos/profiles/{id}`
@@ -834,6 +944,7 @@ impl ScribeClient {
     ) -> Result<(), ScribeError> {
         #[derive(Serialize)]
         struct Body<'a> {
+            #[serde(rename = "target")]
             default_target: Option<&'a str>,
         }
         let url = self.endpoint(&["v1", "memos", "profiles", profile_id, "target"])?;
@@ -863,7 +974,10 @@ impl ScribeClient {
         }
         let env: MemosEnvelope = self.send_json(self.standard_client.get(url), false)?;
         Ok(match env {
-            MemosEnvelope::Page(page) => page,
+            MemosEnvelope::Page(mut page) => {
+                page.has_more |= page.next_before.is_some();
+                page
+            }
             MemosEnvelope::List(memos) => RemoteMemoPage {
                 memos,
                 next_before: None,
@@ -909,6 +1023,7 @@ impl ScribeClient {
         #[derive(Serialize)]
         struct Body<'a> {
             transcript: &'a str,
+            #[serde(rename = "expectedRevision")]
             expected_revision: u64,
         }
         let url = self.endpoint(&["v1", "memos", memo_id, "transcript"])?;
@@ -936,16 +1051,19 @@ impl ScribeClient {
     ) -> Result<RemoteOutput, ScribeError> {
         #[derive(Serialize)]
         struct Body<'a> {
+            #[serde(rename = "profile")]
             profile_id: &'a str,
+            #[serde(rename = "target")]
             target_id: &'a str,
             steering: &'a str,
+            #[serde(rename = "expectedRevision")]
             expected_revision: u64,
         }
         let url = self.endpoint(&["v1", "memos", memo_id, "process"])?;
         let idem_header = HeaderName::from_static("idempotency-key");
         let idem_val =
             HeaderValue::from_str(idempotency_key).map_err(|_| ScribeError::BadRequest)?;
-        self.send_json(
+        self.send_json::<OutputEnvelope>(
             self.process_client
                 .post(url)
                 .header(CONTENT_TYPE, "application/json")
@@ -958,6 +1076,7 @@ impl ScribeClient {
                 }),
             true,
         )
+        .map(OutputEnvelope::into_output)
     }
 
     /// `GET /v1/memos/{id}/jobs/{idempotencyKey}`
@@ -992,7 +1111,10 @@ impl ScribeClient {
             }
             "not_found" => Ok(RemoteJobStatus::NotFound),
             "failed" => Ok(RemoteJobStatus::Failed {
-                status: dto.error_status.unwrap_or_else(|| "failed".to_string()),
+                status: dto
+                    .error_status
+                    .map(WireErrorStatus::into_status)
+                    .unwrap_or_else(|| "failed".to_string()),
             }),
             _ => Err(ScribeError::InvalidResponse),
         }
@@ -1286,6 +1408,95 @@ mod tests {
     }
 
     #[test]
+    fn minimal_catalog_target_uses_public_id_when_model_is_omitted() {
+        let (base_url, handle) = spawn_mock_server(1, |req, stream| match req.target.as_str() {
+            "/v1/memos/targets" => write_http_response(
+                stream,
+                "200 OK",
+                r#"{"targets":[{"id":"other","label":"Other","detail":"Other target","default":false},{"id":"speech-live","label":"Speech live","detail":"Speech input and rewrite","default":true}]}"#,
+            ),
+            _ => write_http_response(stream, "404 Not Found", "{}"),
+        });
+
+        let client = ScribeClient::new(&base_url, None).expect("client");
+        let target = client
+            .list_targets()
+            .expect("minimal target catalog is accepted")
+            .into_iter()
+            .next()
+            .expect("declared default target")
+            .into_model_target();
+
+        assert_eq!(target.id, "speech-live");
+        assert_eq!(target.model, "speech-live");
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn failed_job_receipt_accepts_numeric_error_status() {
+        let (base_url, handle) = spawn_mock_server(2, |req, stream| match req.target.as_str() {
+            "/v1/memos/m-1/jobs/failed-job" => write_http_response(
+                stream,
+                "200 OK",
+                r#"{"status":"failed","errorStatus":502}"#,
+            ),
+            "/v1/memos/m-1/jobs/failed-job-text" => write_http_response(
+                stream,
+                "200 OK",
+                r#"{"status":"failed","errorStatus":"gateway_failed"}"#,
+            ),
+            _ => write_http_response(stream, "404 Not Found", "{}"),
+        });
+
+        let client = ScribeClient::new(&base_url, None).expect("client");
+        assert_eq!(
+            client.reconcile_job("m-1", "failed-job"),
+            Ok(RemoteJobStatus::Failed {
+                status: "502".to_string(),
+            })
+        );
+        assert_eq!(
+            client.reconcile_job("m-1", "failed-job-text"),
+            Ok(RemoteJobStatus::Failed {
+                status: "gateway_failed".to_string(),
+            })
+        );
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn v3_camel_case_memo_and_output_shapes_preserve_revisions_and_timestamps() {
+        let memo: RemoteMemo = serde_json::from_str(
+            r#"{"id":"m-1","origin":"desktop_import","trainingPolicy":"non_training_default","createdAt":"2026-01-02T03:04:05Z","rawTranscript":"Original fictional phrase","transcript":"Edited fictional phrase","transcriptRevision":4,"outputs":[{"id":"out-1","profile":"tasks","profileLabel":"Task list","target":"speech-live","mode":"base","model":"speech-live","transcriptRevision":4,"text":"- [ ] Fictional task","createdAt":"2026-01-02T03:04:06+00:00"}]}"#,
+        )
+        .expect("v3 memo is accepted");
+        assert_eq!(memo.revision, 4);
+        assert!(memo.created_at > 0);
+        assert_eq!(memo.outputs[0].target_id, "speech-live");
+        assert_eq!(memo.outputs[0].source_revision, 4);
+        assert!(memo.outputs[0].created_at > memo.created_at);
+
+        let retained: RemoteMemo = serde_json::from_str(
+            r#"{"id":"m-2","origin":"desktop_import","createdAt":null,"rawTranscript":null,"transcript":null,"transcriptRevision":1,"outputs":[]}"#,
+        )
+        .expect("retained capture summary is accepted");
+        assert_eq!(retained.created_at, 0);
+        assert!(retained.raw_transcript.is_empty());
+        assert!(retained.transcript.is_empty());
+
+        let output: OutputEnvelope = serde_json::from_str(
+            r#"{"output":{"id":"out-2","profile":"tasks","target":"speech-live","model":"speech-live","steering":null,"text":"- [ ] Fictional task","transcriptRevision":4,"createdAt":"2026-01-02T03:04:06Z"}}"#,
+        )
+        .expect("v3 process envelope is accepted");
+        let output = output.into_output();
+        assert_eq!(output.target_id, "speech-live");
+        assert_eq!(output.source_revision, 4);
+        assert!(output.steering.is_empty());
+    }
+
+    #[test]
     fn hermetic_loopback_memo_lifecycle_conflict_process_reconcile_and_deletes() {
         let seen_idem = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_idem_srv = Arc::clone(&seen_idem);
@@ -1301,7 +1512,7 @@ mod tests {
                     );
                 }
                 ("PATCH", "/v1/memos/srv-m1/transcript") => {
-                    if req.body.contains("\"expected_revision\":99") {
+                    if req.body.contains("\"expectedRevision\":99") {
                         write_http_response(stream, "409 Conflict", r#"{"error":"stale_rev"}"#);
                     } else {
                         write_http_response(

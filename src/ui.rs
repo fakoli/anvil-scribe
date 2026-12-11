@@ -329,9 +329,7 @@ impl AnvilScribeApp {
         for (prof_id, target_id) in persisted.builtin_default_targets {
             workspace.builtin_default_targets.insert(prof_id, target_id);
         }
-        workspace.select_default_target(&persisted.default_target_id);
-        let active_prof = workspace.active_memo().selected_profile_id.clone();
-        workspace.compose_target_id = workspace.effective_target_for_profile(&active_prof).id;
+        workspace.restore_default_target(&persisted.default_target_id);
 
         let transcript_input = cx.new(|cx| {
             TextInput::new(

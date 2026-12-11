@@ -5,6 +5,7 @@ edition = "2024"
 description = "Anvil Scribe cross-platform desktop studio built with Rust and GPUI."
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 cpal = "0.18.2"
 gpui = "0.2.2"
 reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
