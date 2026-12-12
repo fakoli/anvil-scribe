@@ -330,9 +330,9 @@ pub fn builtin_profiles() -> Vec<ScribeProfile> {
             id: "tasks".into(),
             label: "Task list".into(),
             description: "Action items as a checklist.".into(),
-            prompt: r#"Maintain a checklist of requests. Ignore explanations, background, completion status and comments. Never turn a statement about existing plans into a new task. Return only checklist lines, starting immediately with a checkbox. No heading or remarks. For new tasks use this format:
+            prompt: r#"Return the updated checklist once. Do not echo any instructions. Maintain a checklist of requests. Ignore explanations, background, completion status and comments. Never turn a statement about existing plans into a new task. Return only checklist lines, starting immediately with a checkbox. No heading or remarks. For new tasks use this format:
 - [ ] Action | Deadline
-Without a deadline use "- [ ] Action". Write concise actions in sentence case. Preserve facts, names, numbers and essential qualifiers exactly. Do not invent details. Keep dates identifying a document or event in the action. Move only the requested day and time for the task itself to the deadline field. Never repeat a deadline in the action. Ignore non-checklist lines in the current draft. Correct only the requested items. Copy every other checklist line exactly and in order. Keep existing checkboxes as they are, even if already checked. If nothing changed, return the checklist lines verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field. Output the updated checklist exactly once. Never include the input labels or the spoken instructions."#.to_string(),
+Without a deadline use "- [ ] Action". Write concise actions in sentence case. Preserve facts, names, numbers and essential qualifiers exactly. Do not invent details. Keep dates identifying a document or event in the action. Move only the requested day and time for the task itself to the deadline field. Never repeat a deadline in the action. Ignore non-checklist lines in the current draft. Correct only the requested items. Copy every other checklist line exactly and in order. Keep existing checkboxes as they are, even if already checked. If nothing changed, return the checklist lines verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field."#.to_string(),
             builtin: true,
             default_target: None,
         },
@@ -961,8 +961,8 @@ impl WorkspaceState {
     pub fn server_changed(&self, server_url: &str) -> bool {
         self.connection_status
             .connected_url()
-            .or_else(|| (!self.settings.server_url.is_empty()).then_some(self.settings.server_url.as_str()))
-            .is_some_and(|previous| previous.trim_end_matches('/') != server_url.trim_end_matches('/'))
+            .unwrap_or(&self.settings.server_url)
+            .trim_end_matches('/') != server_url.trim_end_matches('/')
     }
 
     pub fn set_connection_connecting(&mut self, server_url: String) {
@@ -2277,7 +2277,7 @@ impl WorkspaceState {
     // -----------------------------------------------------------------------
     // Profile CRUD & per-profile default model target
 
-    fn validate_profile_fields(label: &str, description: &str, prompt: &str) -> Option<&'static str> {
+    pub(crate) fn validate_profile_fields(label: &str, description: &str, prompt: &str) -> Option<&'static str> {
         if label.trim().is_empty() {
             return Some("Give the profile a name.");
         }
@@ -2296,7 +2296,7 @@ impl WorkspaceState {
         None
     }
 
-    fn normalize_optional_target(&self, target_id: Option<String>) -> Result<Option<String>, String> {
+    pub(crate) fn normalize_optional_target(&self, target_id: Option<String>) -> Result<Option<String>, String> {
         match target_id {
             None => Ok(None),
             Some(ref id) if id.trim().is_empty() => Ok(None),
@@ -2739,11 +2739,11 @@ mod tests {
             .into_iter()
             .find(|profile| profile.id == "tasks")
             .expect("task list profile");
-        assert!(task_list.prompt.starts_with("Maintain a checklist of requests."));
+        assert!(task_list.prompt.contains("Maintain a checklist of requests."));
         assert!(task_list.prompt.contains("\n- [ ] Action | Deadline\n"));
         assert!(task_list.prompt.contains("Do not invent details."));
         assert!(task_list.prompt.contains("Keep existing checkboxes as they are"));
-        assert!(task_list.prompt.ends_with("Never include the input labels or the spoken instructions."));
+        assert!(task_list.prompt.starts_with("Return the updated checklist once. Do not echo any instructions."));
     }
 
     #[test]
@@ -2760,6 +2760,7 @@ mod tests {
         };
 
         let mut ws = WorkspaceState::new(100);
+        ws.settings.server_url = "https://example.test".into();
         ws.builtin_default_targets
             .insert("email".into(), "profile-target".into());
         ws.select_profile("email", 101);
@@ -2795,6 +2796,7 @@ mod tests {
         assert_eq!(ws.selected_compose_target().unwrap().id, "app-target");
 
         let mut unavailable = WorkspaceState::new(200);
+        unavailable.settings.server_url = "https://example.test".into();
         unavailable.restore_default_target("missing-target");
         unavailable.apply_remote_sync(
             "https://example.test".into(),
@@ -3026,6 +3028,7 @@ mod tests {
     #[test]
     fn compose_selection_remembers_each_profile_and_new_memos_restore_it() {
         let mut ws = WorkspaceState::new(100);
+        ws.settings.server_url = "https://scribe.example.test".into();
 
         ws.select_profile("tasks", 101);
         ws.select_compose_target("secondary");
@@ -3052,6 +3055,7 @@ mod tests {
     #[test]
     fn remote_sync_preserves_unavailable_saved_defaults_and_selection() {
         let mut ws = WorkspaceState::new(100);
+        ws.settings.server_url = "https://scribe.example.test".to_string();
         ws.restore_default_target("saved-remote");
         ws.restore_compose_selection(
             "tasks",
@@ -3087,6 +3091,12 @@ mod tests {
     #[test]
     fn remote_only_first_launch_uses_the_declared_target_once() {
         let mut ws = WorkspaceState::new(100);
+        ws.select_profile("tasks", 100);
+        ws.select_compose_target("secondary");
+        ws.restore_default_target_with_explicit("secondary", true);
+        assert_eq!(ws.last_compose_target_ids.get("tasks").unwrap(), "secondary");
+        assert!(!ws.server_changed(""));
+        assert!(ws.server_changed("https://scribe.example.test"));
         ws.apply_remote_sync(
             "https://scribe.example.test".to_string(),
             vec![ModelTarget {
@@ -3105,6 +3115,8 @@ mod tests {
         );
 
         assert_eq!(ws.settings.default_target_id, "remote-only");
+        assert_eq!(ws.active_memo().selected_profile_id, "tasks");
+        assert!(!ws.last_compose_target_ids.contains_key("tasks"));
         assert_eq!(ws.compose_target_id, "remote-only");
         assert!(ws.selected_compose_target().is_some());
     }
@@ -3132,6 +3144,7 @@ mod tests {
         assert_eq!(neutral.settings.default_target_id, "declared-default");
 
         let mut explicit = WorkspaceState::new(200);
+        explicit.settings.server_url = "https://scribe.example.test".to_string();
         explicit.restore_default_target_with_explicit(DEFAULT_TARGET_ID, true);
         explicit.apply_remote_sync(
             "https://scribe.example.test".to_string(),

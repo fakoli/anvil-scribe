@@ -949,7 +949,9 @@ impl AnvilScribeApp {
         if self.workspace.workspace_locked() {
             return;
         }
-        if !self.workspace.selected_profile_is_available() {
+        if self.profile_sync.contains_key(&self.workspace.active_memo().selected_profile_id)
+            || !self.workspace.selected_profile_is_available()
+        {
             self.workspace.status_notice = Some((
                 StatusTone::Warning,
                 RewriteBlocker::ProfileUnavailable.message().to_string(),
@@ -2068,6 +2070,11 @@ impl AnvilScribeApp {
         let Some((client, session_gen)) = self.active_remote_client() else {
             return;
         };
+        if self.profile_sync.contains_key(&profile_id) {
+            self.workspace.last_error = Some(RewriteBlocker::ProfileUnavailable.message().to_string());
+            cx.notify();
+            return;
+        }
         let pending = match self.workspace.begin_rewrite_for_memo(
             &memo_id,
             &profile_id,
@@ -2485,33 +2492,33 @@ impl AnvilScribeApp {
         target_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.is_remote_connected() && self.profile_sync.contains_key(profile_id) {
+        if self.workspace.workspace_locked() || self.profile_sync.contains_key(profile_id) {
             return;
         }
-        if self
-            .workspace
-            .set_profile_default_target(profile_id, target_id.clone())
-            .is_ok()
-        {
+        if let Some((client, session_gen)) = self.active_remote_client() {
+            let target = target_id.clone();
+            self.finish_profile_update(profile_id.to_string(), session_gen, move |id| {
+                client.set_profile_target(id, target.as_deref())
+            }, move |workspace, id, ()| {
+                workspace.set_profile_default_target(id, target_id)
+            }, cx);
+        } else if self.workspace.set_profile_default_target(profile_id, target_id).is_ok() {
             self.persist_settings();
-            if let Some((client, session_gen)) = self.active_remote_client() {
-                let pid = profile_id.to_string();
-                self.profile_sync.insert(pid.clone(), ProfileSync::Updating);
-                self.finish_profile_update(pid, session_gen, move |id| {
-                    client.set_profile_target(id, target_id.as_deref())
-                }, cx);
-            }
         }
         cx.notify();
     }
 
-    fn finish_profile_update(
-        &self,
+    // Keep the last confirmed profile visible until the server accepts the edit.
+    // While it is in flight neither Compose nor History may send that profile.
+    fn finish_profile_update<T: Send + 'static>(
+        &mut self,
         id: String,
         session_gen: u64,
-        update: impl FnOnce(&str) -> Result<(), ScribeError> + Send + 'static,
+        update: impl FnOnce(&str) -> Result<T, ScribeError> + Send + 'static,
+        commit: impl FnOnce(&mut WorkspaceState, &str, T) -> Result<(), String> + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.profile_sync.insert(id.clone(), ProfileSync::Updating);
         cx.spawn(async move |weak, cx| {
             let remote_id = id.clone();
             let result = cx.background_executor().spawn(async move { update(&remote_id) }).await;
@@ -2520,8 +2527,12 @@ impl AnvilScribeApp {
                     return;
                 }
                 this.profile_sync.remove(&id);
-                if let Err(err) = result {
-                    this.workspace.last_error = Some(err.user_message().to_string());
+                match result
+                    .map_err(|err| err.user_message().to_string())
+                    .and_then(|saved| commit(&mut this.workspace, &id, saved))
+                {
+                    Ok(()) => this.persist_settings(),
+                    Err(message) => this.workspace.last_error = Some(message),
                 }
                 cx.notify();
             });
@@ -2531,7 +2542,7 @@ impl AnvilScribeApp {
     fn selectable_profiles(&self) -> Vec<ScribeProfile> {
         let mut profiles = self.workspace.all_profiles();
         if self.workspace.is_remote_connected() {
-            profiles.retain(|profile| matches!(self.profile_sync.get(&profile.id), None | Some(ProfileSync::Updating)));
+            profiles.retain(|profile| !self.profile_sync.contains_key(&profile.id));
         }
         profiles
     }
@@ -2933,27 +2944,38 @@ impl AnvilScribeApp {
                 self.sync_created_profile(created, cx);
             }
         } else if let Some(edit_id) = self.editing_profile_id.clone() {
-            if self
-                .workspace
-                .update_custom_profile(
-                    &edit_id,
-                    &label,
-                    &description,
-                    &prompt,
-                    default_target.clone(),
-                )
-                .is_ok()
-            {
-                self.editing_profile_id = None;
-                self.selected_profile_detail_id = edit_id.clone();
-                if let Some((client, session_gen)) = self.active_remote_client() {
-                    self.profile_sync.insert(edit_id.clone(), ProfileSync::Updating);
-                    self.finish_profile_update(edit_id, session_gen, move |id| {
-                        client.update_profile(id, &label, &description, &prompt, default_target.as_deref())
-                            .map(|_| ())
-                    }, cx);
-                }
+            if self.workspace.workspace_locked() || self.profile_sync.contains_key(&edit_id) {
+                return;
             }
+            if let Some((client, session_gen)) = self.active_remote_client() {
+                if let Some(message) = WorkspaceState::validate_profile_fields(&label, &description, &prompt) {
+                    self.workspace.last_error = Some(message.to_string());
+                    cx.notify();
+                    return;
+                }
+                let target = match self.workspace.normalize_optional_target(default_target) {
+                    Ok(target) => target,
+                    Err(message) => {
+                        self.workspace.last_error = Some(message);
+                        cx.notify();
+                        return;
+                    }
+                };
+                self.finish_profile_update(edit_id.clone(), session_gen, move |id| {
+                    client.update_profile(id, label.trim(), description.trim(), prompt.trim(), target.as_deref())
+                }, |workspace, id, saved| {
+                    workspace.update_custom_profile(
+                        id, &saved.label, &saved.description, &saved.prompt, saved.default_target,
+                    )
+                }, cx);
+            } else if self.workspace.update_custom_profile(
+                &edit_id, &label, &description, &prompt, default_target,
+            ).is_err() {
+                cx.notify();
+                return;
+            }
+            self.editing_profile_id = None;
+            self.selected_profile_detail_id = edit_id;
         }
         cx.notify();
     }
