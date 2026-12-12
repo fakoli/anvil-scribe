@@ -265,6 +265,11 @@ class ScribeServerTests(unittest.TestCase):
             headers = {"Authorization": "Bearer fixture-client"}
             fields = {"audio": ("segment.wav", wav), "profile": b"tasks",
                       "priorDraft": b"- [ ] Call Tuesday", "clientRevision": b"2"}
+            content_type, body = _multipart({k: v for k, v in fields.items() if k != "clientRevision"})
+            status, _, failure = _request(port, "POST", "/v1/memos/preview",
+                                          headers={**headers, "Content-Type": content_type}, body=body)
+            self.assertEqual(status, 400)
+            self.assertIn("clientRevision", failure["error"])
             content_type, body = _multipart(fields)
             status, _, preview = _request(port, "POST", "/v1/memos/preview",
                                           headers={**headers, "Content-Type": content_type}, body=body)
@@ -278,7 +283,7 @@ class ScribeServerTests(unittest.TestCase):
             self.assertEqual(status, 200, memo)
             path = "/v1/memos/" + memo["id"]
             self.assertEqual(memo["rawTranscript"], "Move the call to Friday.")
-            payload = {"profile": "tasks", "draft": preview["draft"], "clientRevision": 2,
+            payload = {"profile": "tasks", "target": preview["target"], "draft": preview["draft"], "clientRevision": 2,
                        "expectedRevision": memo["transcriptRevision"]}
             save_headers = {**headers, "Content-Type": "application/json", "Idempotency-Key": "live-2"}
             def save(data):

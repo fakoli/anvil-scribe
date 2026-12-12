@@ -38,7 +38,9 @@ const MIN_PREVIEW_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 2;
 /// `end_sample` becomes the caller's next cursor only after the server accepts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LivePreviewChunk {
-    pub wav: Vec<u8>,
+    /// Ephemeral speech-focused WAV sent to the preview service. The full capture stays
+    /// in the recording buffer for cursor accounting and final-recording reconstruction.
+    pub preview_wav: Vec<u8>,
     pub end_sample: usize,
     pub silent: bool,
 }
@@ -133,6 +135,36 @@ pub fn encode_pcm16_wav(samples_16k_mono: &[i16]) -> Vec<u8> {
     out
 }
 
+/// Re-encodes a voiced natural-pause chunk with a bounded context margin.
+///
+/// The cursor remains tied to the full disjoint interval. This only avoids sending long
+/// digital padding into the ephemeral speech adapter, which can otherwise crowd out the
+/// actual correction from its fixed context. Quiet samples inside the selected range are
+/// retained; zeros are padded where the requested 150 ms context falls beyond an edge.
+fn encode_voice_focused_preview(samples: &[i16]) -> Vec<u8> {
+    const VOICE_THRESHOLD: u16 = 64;
+    const MARGIN_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 15) / 100;
+    let Some(first_voice) = samples
+        .iter()
+        .position(|sample| sample.unsigned_abs() > VOICE_THRESHOLD)
+    else {
+        return encode_pcm16_wav(samples);
+    };
+    let last_voice = samples
+        .iter()
+        .rposition(|sample| sample.unsigned_abs() > VOICE_THRESHOLD)
+        .expect("first voice guarantees last voice");
+    let available_before = first_voice.min(MARGIN_SAMPLES);
+    let available_after = (samples.len().saturating_sub(last_voice + 1)).min(MARGIN_SAMPLES);
+    let mut focused = Vec::with_capacity(
+        MARGIN_SAMPLES * 2 + last_voice.saturating_sub(first_voice) + 1,
+    );
+    focused.extend(std::iter::repeat_n(0i16, MARGIN_SAMPLES - available_before));
+    focused.extend_from_slice(&samples[first_voice - available_before..last_voice + 1 + available_after]);
+    focused.extend(std::iter::repeat_n(0i16, MARGIN_SAMPLES - available_after));
+    encode_pcm16_wav(&focused)
+}
+
 /// Re-encodes the unaccepted tail from a PCM16 WAV frozen at Stop.
 pub fn preview_chunk_from_pcm16_wav(wav: &[u8], accepted_sample: usize) -> Option<LivePreviewChunk> {
     if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" || &wav[36..40] != b"data" {
@@ -149,7 +181,7 @@ pub fn preview_chunk_from_pcm16_wav(wav: &[u8], accepted_sample: usize) -> Optio
         .collect();
     Some(LivePreviewChunk {
         silent: tail.iter().all(|sample| sample.unsigned_abs() <= 64),
-        wav: encode_pcm16_wav(&tail),
+        preview_wav: encode_pcm16_wav(&tail),
         end_sample: samples.len() / 2,
     })
 }
@@ -632,6 +664,27 @@ impl LiveMicCapture {
         let silence_samples = (TARGET_SAMPLE_RATE as usize * 3) / 10;
         // Digital silence only. A low threshold avoids dropping quiet spoken words.
         let threshold = 64i16;
+        let leading_voice = guard.samples[start..search_end]
+            .iter()
+            .position(|sample| sample.unsigned_abs() > threshold as u16)
+            .map(|offset| start + offset);
+        if let Some(first_voice) = leading_voice {
+            if first_voice.saturating_sub(start) >= silence_samples {
+                return Some(LivePreviewChunk {
+                    preview_wav: Vec::new(),
+                    end_sample: first_voice,
+                    silent: true,
+                });
+            }
+        } else if search_end.saturating_sub(start) >= silence_samples {
+            // Advance captured digital silence locally. Sending it to STT can produce a
+            // rejected empty request, which would otherwise leave this cursor stuck.
+            return Some(LivePreviewChunk {
+                preview_wav: Vec::new(),
+                end_sample: search_end,
+                silent: true,
+            });
+        }
         let mut run = 0usize;
         let mut end_after_pause = None;
         for index in min_end..search_end {
@@ -646,17 +699,26 @@ impl LiveMicCapture {
                 run = 0;
             }
         }
-        let has_voice = guard.samples[start..search_end]
-            .iter()
-            .any(|sample| sample.unsigned_abs() > threshold as u16);
+        let natural_pause = end_after_pause.is_some() || run >= silence_samples;
         let end_sample = end_after_pause
             .or_else(|| (run >= silence_samples).then_some(search_end))
             .or_else(|| (guard.samples.len() >= hard_end).then_some(hard_end))?;
         if end_sample <= start {
             return None;
         }
+        // Judge silence only over the exact interval being emitted. Looking through
+        // `search_end` can see the next phrase after a long pause and incorrectly send
+        // a silence-only WAV as speech.
+        let has_voice = guard.samples[start..end_sample]
+            .iter()
+            .any(|sample| sample.unsigned_abs() > threshold as u16);
+        let samples = &guard.samples[start..end_sample];
         Some(LivePreviewChunk {
-            wav: encode_pcm16_wav(&guard.samples[start..end_sample]),
+            preview_wav: if has_voice && natural_pause {
+                encode_voice_focused_preview(samples)
+            } else {
+                encode_pcm16_wav(samples)
+            },
             end_sample,
             silent: !has_voice,
         })
@@ -856,11 +918,57 @@ mod tests {
     }
 
     #[test]
+    fn preview_skips_a_long_leading_pause_before_the_next_phrase() {
+        let capture = LiveMicCapture {
+            stream: None,
+            state: Arc::new(Mutex::new(CaptureState::new())),
+        };
+        let mut state = capture.state.lock().expect("capture state");
+        // A completed phrase may be followed by a long pause and then a correction.
+        // The pause must advance locally, never reach STT as an empty speech request.
+        state.samples.extend(std::iter::repeat_n(0i16, 32_000));
+        state.samples.extend(std::iter::repeat_n(2_000i16, 16_000));
+        state.samples.extend(std::iter::repeat_n(0i16, 4_800));
+        state.samples.extend(std::iter::repeat_n(2_000i16, 1_000));
+        drop(state);
+
+        let silence = capture.next_preview_chunk(0).expect("leading silence");
+        assert!(silence.silent);
+        assert_eq!(silence.end_sample, 32_000);
+
+        let phrase = capture
+            .next_preview_chunk(silence.end_sample)
+            .expect("corrected phrase");
+        assert!(!phrase.silent);
+        assert_eq!(phrase.end_sample, 52_800);
+    }
+
+    #[test]
+    fn natural_pause_preview_bounds_padding_without_changing_the_cursor_interval() {
+        let capture = LiveMicCapture {
+            stream: None,
+            state: Arc::new(Mutex::new(CaptureState::new())),
+        };
+        let mut state = capture.state.lock().expect("capture state");
+        state.samples.extend(std::iter::repeat_n(2_000i16, 16_000));
+        state.samples.extend(std::iter::repeat_n(0i16, 32_000));
+        state.samples.extend(std::iter::repeat_n(2_000i16, 1_000));
+        drop(state);
+
+        let chunk = capture.next_preview_chunk(0).expect("natural pause chunk");
+        // The cursor still consumes the complete phrase and its two-second pause.
+        assert_eq!(chunk.end_sample, 48_000);
+        // The ephemeral preview contains the phrase plus the bounded 150 ms trailing
+        // context, not two seconds of digital padding.
+        assert_eq!(chunk.preview_wav.len(), 44 + 20_800 * 2);
+    }
+
+    #[test]
     fn frozen_wav_tail_uses_the_unaccepted_cursor() {
         let wav = encode_pcm16_wav(&[100i16, 200, 300, 400]);
         let tail = preview_chunk_from_pcm16_wav(&wav, 2).expect("tail");
         assert_eq!(tail.end_sample, 4);
-        assert_eq!(tail.wav, encode_pcm16_wav(&[300i16, 400]));
+        assert_eq!(tail.preview_wav, encode_pcm16_wav(&[300i16, 400]));
     }
 
     #[cfg(unix)]

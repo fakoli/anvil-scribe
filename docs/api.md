@@ -32,7 +32,7 @@ Keep one request in flight per recording. Advance the audio cursor only after ac
 
 Size the memo upload limit for the recording duration you allow. A minute of native WAV takes 1.92 MB. A full 15 minutes needs 28.8 MB plus the multipart envelope.
 
-When recording ends, finish the outstanding audio, upload the complete recording, and post the final `draft`, `profile`, `clientRevision` and the memo’s `expectedRevision` to `/v1/memos/<id>/live-draft` with an `Idempotency-Key`. Include any selected `target` and `steering`. The output records its client-preview origin and the raw transcript stays available.
+When recording ends, finish the outstanding audio, upload the complete recording, and post the final `draft`, `profile`, `clientRevision` and the memo’s `expectedRevision` to `/v1/memos/<id>/live-draft` with an `Idempotency-Key`. Send the concrete `target` from the preview response and any selected `steering`. The output records its client-preview origin and the raw transcript stays available.
 
 ## Real-Time Capability Router (`:8000`)
 

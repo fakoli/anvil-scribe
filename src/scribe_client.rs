@@ -282,6 +282,10 @@ pub struct RemoteOutput {
     pub model: String,
     #[serde(default)]
     pub mode: String,
+    /// Server-declared provenance. In particular, a live draft is created from
+    /// client-held preview state, not generated from the final uploaded memo.
+    #[serde(default)]
+    pub source: String,
     #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub steering: String,
     pub text: String,
@@ -329,19 +333,8 @@ impl RemoteOutput {
         local_steering_rev: u64,
         use_local_revisions: bool,
     ) -> MemoOutput {
-        let mode = parse_route_mode(&self.mode);
-        let target_model = if !self.target_model.is_empty() {
-            self.target_model
-        } else if !self.model.is_empty() {
-            self.model.clone()
-        } else {
-            fallback_target_model.to_string()
-        };
-        let identity = if !self.model.is_empty() {
-            self.model
-        } else {
-            target_model.clone()
-        };
+        let mode = parse_route_mode(&self.mode, &self.source);
+        let client_submitted = mode == RouteMode::ClientSubmittedLiveDraft;
         let profile_id = if self.profile_id.is_empty() {
             fallback_profile_id.to_string()
         } else {
@@ -358,9 +351,29 @@ impl RemoteOutput {
             self.target_id
         };
         let target_label = if self.target_label.is_empty() {
-            fallback_target_label.to_string()
+            if client_submitted {
+                target_id.clone()
+            } else {
+                fallback_target_label.to_string()
+            }
         } else {
             self.target_label
+        };
+        let target_model = if !self.target_model.is_empty() {
+            self.target_model
+        } else if !self.model.is_empty() {
+            self.model.clone()
+        } else if client_submitted {
+            String::new()
+        } else {
+            fallback_target_model.to_string()
+        };
+        let identity = if !self.model.is_empty() {
+            self.model
+        } else if client_submitted {
+            String::new()
+        } else {
+            target_model.clone()
         };
 
         let source_revision = if use_local_revisions || self.source_revision == 0 {
@@ -410,8 +423,10 @@ pub struct RemoteMemo {
     pub created_at: u64,
     #[serde(default, rename = "updatedAt", alias = "updated_at", deserialize_with = "deserialize_timestamp_ms")]
     pub updated_at: u64,
-    #[serde(default, alias = "rawTranscript", deserialize_with = "deserialize_nullable_string")]
-    pub raw_transcript: String,
+    /// `Some(\"\")` is a known empty immutable transcript; `None` is an older response
+    /// that omitted it (or explicitly returned null) and may use the editable transcript.
+    #[serde(default, alias = "rawTranscript")]
+    pub raw_transcript: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub transcript: String,
     #[serde(default)]
@@ -437,11 +452,7 @@ impl RemoteMemo {
         } else {
             origin.training_policy()
         };
-        let raw_transcript = if self.raw_transcript.is_empty() {
-            self.transcript.clone()
-        } else {
-            self.raw_transcript
-        };
+        let raw_transcript = self.raw_transcript.unwrap_or_else(|| self.transcript.clone());
         let selected_profile_id = if self.selected_profile_id.is_empty() {
             FREEFORM_PROFILE_ID.to_string()
         } else {
@@ -604,8 +615,11 @@ fn parse_memo_origin(raw: &str) -> MemoOrigin {
     }
 }
 
-fn parse_route_mode(raw: &str) -> RouteMode {
-    match raw {
+fn parse_route_mode(mode: &str, source: &str) -> RouteMode {
+    if source == "client_submitted_live_draft" || mode == "client_submitted_live_draft" {
+        return RouteMode::ClientSubmittedLiveDraft;
+    }
+    match mode {
         "fixture" => RouteMode::Fixture,
         "personalized" => RouteMode::Personalized,
         _ => RouteMode::Base,
@@ -1223,7 +1237,10 @@ impl ScribeClient {
         )?;
         let url = self.endpoint(&["v1", "memos", "preview"])?;
         self.send_json(
-            self.standard_client
+            // A formatted preview may invoke the server's bounded live rewrite. It has
+            // the same allowed duration as `/process`, while response semantics remain
+            // non-mutating preview semantics (`is_process = false` below).
+            self.process_client
                 .post(url)
                 .header(CONTENT_TYPE, header_ct)
                 .body(body),
@@ -1556,8 +1573,14 @@ mod tests {
         )
         .expect("retained capture summary is accepted");
         assert_eq!(retained.created_at, 0);
-        assert!(retained.raw_transcript.is_empty());
+        assert_eq!(retained.raw_transcript, None);
         assert!(retained.transcript.is_empty());
+
+        let empty_raw: RemoteMemo = serde_json::from_str(
+            r#"{"id":"m-3","rawTranscript":"","transcript":"An edited silent memo","transcriptRevision":1,"outputs":[]}"#,
+        )
+        .expect("an explicit empty raw transcript is accepted");
+        assert_eq!(empty_raw.into_memo_record().raw_transcript, "");
 
         let output: OutputEnvelope = serde_json::from_str(
             r#"{"output":{"id":"out-2","profile":"tasks","target":"speech-live","model":"speech-live","steering":null,"text":"- [ ] Fictional task","transcriptRevision":4,"createdAt":"2026-01-02T03:04:06Z"}}"#,
@@ -1565,6 +1588,19 @@ mod tests {
         .expect("v3 process envelope is accepted");
         let output = output.into_output();
         assert_eq!(output.target_id, "speech-live");
+
+        let live_output: RemoteOutput = serde_json::from_str(
+            r#"{"id":"out-live","source":"client_submitted_live_draft","mode":"client_submitted_live_draft","text":"- [ ] Fictional task"}"#,
+        )
+        .expect("live draft output is accepted");
+        let hydrated_live_output = live_output.into_memo_output(
+            "tasks", "Tasks", "speech-live", "Speech", "invented-model", 1, 0, false,
+        );
+        assert_eq!(hydrated_live_output.mode, RouteMode::ClientSubmittedLiveDraft);
+        assert_eq!(hydrated_live_output.target_id, "speech-live");
+        assert_eq!(hydrated_live_output.target_label, "speech-live");
+        assert!(hydrated_live_output.target_model.is_empty());
+        assert!(hydrated_live_output.identity.is_empty());
         assert_eq!(output.source_revision, 4);
         assert!(output.steering.is_empty());
     }

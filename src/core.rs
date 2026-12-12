@@ -110,6 +110,9 @@ pub enum RouteMode {
     Fixture,
     Base,
     Personalized,
+    /// A formatted draft assembled by the desktop from live preview segments, then
+    /// persisted as an output beside the authoritative uploaded recording.
+    ClientSubmittedLiveDraft,
 }
 
 impl RouteMode {
@@ -118,13 +121,16 @@ impl RouteMode {
             Self::Fixture => "Synthetic fixture",
             Self::Base => "Base model",
             Self::Personalized => "Personalized model",
+            Self::ClientSubmittedLiveDraft => "Live draft (client submitted)",
         }
     }
 
     pub fn format_model_identity(self, identity: &str) -> String {
         match self {
             Self::Fixture => format!("Model: {identity} (synthetic)"),
-            Self::Base | Self::Personalized => format!("Model: {identity}"),
+            Self::Base | Self::Personalized | Self::ClientSubmittedLiveDraft => {
+                format!("Model: {identity}")
+            }
         }
     }
 }
@@ -3279,6 +3285,7 @@ mod tests {
             target_model: "llm.voice".into(),
             model: "llm.voice".into(),
             mode: "base".into(),
+            source: String::new(),
             steering: String::new(),
             text: "v4 final polished".into(),
             source_revision: 1, // server starts at revision 1!
