@@ -9,6 +9,7 @@
        enforced via strict URL validation, plain-text-only rendering, credentials:'omit',
        and redirect:'error' on every fetch. -->
   <title>Anvil Scribe</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
   <script type="module" src="plugin.js"></script>
 </head>
@@ -16,7 +17,7 @@
   <main id="app-main">
     <header class="top">
       <div>
-        <h1>Anvil Scribe</h1>
+        <h1><svg class="browser-only" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h20l-4 5h-3l2 6H7l2-6H6L2 7Zm3 14h14"/></svg>Anvil Scribe</h1>
         <p class="sub"><span id="conn-dot" class="dot" data-state="unconfigured" aria-hidden="true"></span><span id="conn-sub">Offline · configure your server</span></p>
         <p class="sub glasses-sub"><span>Glasses:</span> <b id="glasses-state" data-tone="muted">Checking</b></p>
       </div>
@@ -48,7 +49,29 @@
       <section class="card source-card" aria-label="Source">
         <div class="card-head">
           <h2>Source</h2>
-          <button id="new-memo" class="btn-ghost" type="button" hidden>New memo</button>
+          <div class="btn-group">
+            <button id="browser-import" class="btn-ghost browser-only" type="button">Import</button>
+            <input id="browser-file" hidden type="file" accept="audio/wav,audio/ogg,.wav,.ogg">
+            <button id="new-memo" class="btn-ghost" type="button" hidden>New memo</button>
+          </div>
+        </div>
+        <div class="browser-controls browser-only" aria-label="Live dictation controls">
+          <label class="select" for="browser-profile">
+            <span>Profile</span>
+            <select id="browser-profile"></select>
+          </label>
+          <div id="browser-target-slot" class="browser-target-slot"></div>
+          <label class="select" for="browser-prompt">
+            <span>Instructions</span>
+            <textarea id="browser-prompt" rows="3" maxlength="2048" placeholder="Use the selected profile instructions"></textarea>
+          </label>
+          <div class="browser-device-row">
+            <label class="select" for="browser-mic">
+              <span>Microphone</span>
+              <select id="browser-mic"><option value="">System default</option></select>
+            </label>
+            <button id="browser-devices" class="btn-ghost" type="button">Find microphones</button>
+          </div>
         </div>
         <div class="recorder">
           <button id="record" class="record" type="button" data-state="idle" aria-label="Start recording" disabled>
@@ -61,6 +84,9 @@
           </div>
           <p id="status" class="status" role="status">Connecting to the host…</p>
           <button id="retry" class="btn-primary" type="button" hidden>Retry upload</button>
+          <button id="browser-cancel" class="btn-ghost browser-only" type="button" hidden>Cancel</button>
+          <button id="browser-download" class="btn-ghost browser-only" type="button" hidden>Download recording</button>
+          <meter id="browser-level" class="browser-only" min="0" max="1" value="0" aria-label="Microphone input level" hidden></meter>
         </div>
 
         <div class="source-transcript" aria-label="Transcript">
@@ -72,6 +98,11 @@
             </div>
           </div>
           <p id="live" class="live-text placeholder">Your words appear here as you speak.</p>
+          <textarea id="browser-transcript" class="browser-only" rows="8" aria-label="Transcript" placeholder="Record, import audio, or type a note here."></textarea>
+          <div class="browser-transcript-actions browser-only">
+            <button id="browser-save-text" class="btn-ghost" type="button">Save transcript</button>
+            <button id="browser-sync" class="btn-ghost" type="button">Sync</button>
+          </div>
         </div>
       </section>
 
@@ -89,6 +120,14 @@
           <button id="run" class="btn-primary" type="button" disabled>Rewrite</button>
         </div>
 
+        <section id="browser-draft" class="browser-draft browser-only" aria-label="Live formatted draft">
+          <div class="card-head">
+            <h3>Notebook</h3>
+            <button id="browser-draft-copy" class="btn-ghost" type="button">Copy</button>
+          </div>
+          <p id="browser-draft-text" class="nb-paper">Your formatted draft appears here while you dictate.</p>
+        </section>
+
         <div id="notebook-pages" class="notebook-pages" hidden>
           <div id="notebook-tabs" class="nb-tabs" role="tablist" aria-label="Generated rewrites"></div>
           <article id="notebook-sheet" class="nb-sheet" role="tabpanel">
@@ -102,6 +141,7 @@
                 <button id="nb-rerun" class="btn-ghost" type="button">Re-run</button>
                 <button id="nb-share" class="btn-ghost" type="button" hidden>Share</button>
                 <button id="nb-copy" class="btn-ghost" type="button">Copy</button>
+                <button id="browser-delete-output" class="btn-ghost danger browser-only" type="button" hidden>Delete</button>
               </div>
             </div>
             <p id="nb-text" class="nb-paper"></p>
@@ -156,6 +196,7 @@
         </div>
         <div class="row end center">
           <button id="f-delete" class="btn-ghost danger" type="button" hidden>Delete</button>
+          <button id="browser-new-profile-copy" class="btn-ghost browser-only" type="button" hidden>Duplicate</button>
           <button id="f-cancel" class="btn-ghost" type="button">Cancel</button>
           <button id="f-save" class="btn-primary" type="submit">Save</button>
         </div>
@@ -166,7 +207,10 @@
     <section id="view-settings" class="view" hidden>
       <div class="card-head">
         <h2>Settings</h2>
-        <button id="btn-settings-back" class="btn-ghost" type="button">Done</button>
+        <div class="btn-group">
+          <button id="browser-disconnect" class="btn-ghost danger browser-only" type="button">Disconnect</button>
+          <button id="btn-settings-back" class="btn-ghost" type="button">Done</button>
+        </div>
       </div>
 
       <form id="settings-form" class="card form" novalidate>
@@ -223,11 +267,20 @@
             <span class="field-hint">Show warm editorial lines and spine margin in the Notebook draft sheet.</span>
           </span>
         </label>
+        <div class="field browser-only">
+          <label for="browser-theme">Appearance</label>
+          <select id="browser-theme">
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </div>
       </section>
 
       <section class="card about-card" aria-label="About and privacy">
         <h2>About &amp; Privacy</h2>
         <p class="field-hint"><strong>Anvil Scribe 0.7.0</strong> for MemoMind. Audio and text go only to your configured server. Smart-glasses memos carry permanent non-training provenance (<code>excluded_device_terms</code>) and must never be used to train, fine-tune, or evaluate models.</p>
+        <p class="field-hint browser-only">Scribe sends audio to your server as you speak. Stop saves the recording, transcript and draft. Cancel discards the recording. This browser stores the connection and display settings locally.</p>
       </section>
     </section>
 

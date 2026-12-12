@@ -251,3 +251,158 @@ code { font-size: .95em; color: var(--foreground); background: var(--muted); pad
 .toast { position: fixed; z-index: 40; left: 50%; bottom: calc(1.25rem + env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--primary); color: var(--primary-foreground); font-size: .85rem; font-weight: 600; padding: .55rem 1rem; border-radius: 999px; box-shadow: 0 6px 18px rgba(17, 17, 17, .25); }
 .sheet { position: fixed; z-index: 50; inset: 0; background: rgba(17, 17, 17, .35); display: grid; place-items: end center; padding: 1rem; }
 .sheet-body { width: 100%; max-width: 30rem; display: grid; gap: .6rem; }
+
+/* The regular browser Studio shares the MemoMind document and controls. The
+   plugin adds .studio only for an explicitly requested browser session. */
+.browser-only { display: none; }
+/* Match the native studio palette in src/theme.rs. */
+html.studio {
+  --background: #f7f9fb; --card: #fff; --muted: #eef2f5; --glass: #f6f8fa;
+  --foreground: #0f1720; --muted-foreground: #55636f; --border: #0f172020; --edge: #0f17203d;
+  --primary: #b65a00; --gold: #9a4b00; --success: #0b7a55; --destructive: #b3243a;
+  --nb-sheet: #fbfaf5; --nb-paper: #fdfcf8; --nb-border: #8a530029;
+  --nb-margin: #b65a0052; --nb-rule: #8a530018; --nb-tab-idle: #f3f0e6;
+  --shadow: 0 10px 28px #0f172012, 0 2px 6px #0f17200a;
+  --radius-lg: 14px; --radius-md: 10px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+html.studio[data-theme="dark"] {
+  color-scheme: dark;
+  --background: #0a0e13; --card: #10161d; --muted: #161e27; --glass: #10161d;
+  --foreground: #e9eef3; --muted-foreground: #9dacb9; --border: #94a3b829; --edge: #94a3b855;
+  --primary: #ffb454; --primary-foreground: #1b1204; --gold: #ffb454; --success: #4fd1a1; --destructive: #ff8593;
+  --nb-sheet: #12171f; --nb-paper: #141a23; --nb-border: #ffb45430;
+  --nb-margin: #ffb45457; --nb-rule: #94a3b822; --nb-tab-idle: #161e27;
+  --shadow: 0 14px 32px #0000005c, 0 2px 6px #00000038;
+}
+
+/* The header and workspace always share the available window height. */
+html.studio {
+  & .browser-only { display: revert; }
+  & :is(.glasses-sub, .hints, .foot, #nb-hud, #pill, #live, #cfg-reset),
+  & #settings-form :is(.field:has(#cfg-api-key), .check-row),
+  & .about-card > :not(.browser-only), & .notebook > :is(.card-head, .row) { display: none !important; }
+  & main { max-width: 100rem; height: 100dvh; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); padding: 14px; gap: 14px; }
+  & :is(.view, .card, .select, .field, .notebook-pages, .nb-sheet, .source-transcript, .browser-target-slot, .browser-device-row, .browser-controls, select, textarea, input) { min-width: 0; min-height: 0; }
+  & .top { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 8px 14px; border-radius: 14px; background: var(--card); box-shadow: var(--shadow); border: 1px solid var(--border); }
+  & .top > div { display: flex; align-items: center; gap: .7rem; }
+  & .top-actions { grid-column: -2; justify-self: end; }
+  & h1 { font-size: 1.08rem; display: flex; align-items: center; gap: .5rem; white-space: nowrap; }
+  & h1 svg { width: 26px; height: 26px; stroke: var(--primary); fill: none; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+  & .top .sub { margin: 0; font-size: .76rem; color: var(--muted-foreground); }
+  & .tabs { padding: 3px; border-radius: 10px; gap: 4px; background: var(--muted); }
+  & .tabs button { font-size: .82rem; padding: 0 1.1rem; flex: auto; border-radius: 7px; min-height: 31px; white-space: nowrap; }
+  & .rec-readout { margin: 0; color: var(--destructive); }
+  & .timer { font-size: .9rem; }
+  & :is(.btn-primary, .btn-ghost) { border-radius: 8px; min-height: 34px; font-size: .82rem; }
+  & :is(.icon-btn, .record) {
+    width: 34px; height: 34px; min-height: 34px; display: grid; place-items: center;
+    color: var(--foreground); background: transparent; box-shadow: none;
+    border: 1px solid transparent; border-radius: 8px; padding: 0; flex: 0 0 auto;
+  }
+  & .icon-btn[aria-expanded="true"] { color: var(--gold); background: var(--muted); }
+  & .icon-btn svg, & .record svg { width: 18px; height: 18px; stroke-width: 1.8; }
+  & .record { color: var(--primary-foreground); background: var(--primary); }
+  & .record[data-state="recording"] { background: #b3243a; color: white; animation: none; }
+  & .icon-stop { width: 13px; height: 13px; border-radius: 3px; }
+  & button:disabled { cursor: default; opacity: .42; }
+  & button:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
+  & :is(.btn-ghost.danger, .nb-sheet[data-state="failed"] .nb-paper, .cfg-feedback[data-tone="bad"]) { color: var(--destructive); }
+  & .btn-ghost.danger { border-color: var(--border); }
+  & .icon-btn.danger { border-color: transparent; }
+  & .btn-group { gap: 6px; }
+  & .btn-primary:disabled { opacity: 1; background: var(--muted); color: var(--muted-foreground); border-color: var(--border); }
+  & .card { padding: 15px; }
+  & .card-head { min-height: 34px; }
+  & h2 { font-size: 1rem; letter-spacing: -.015em; }
+  & h3, & .source-card > .select > span { font-size: .86rem; text-transform: none; letter-spacing: 0; color: var(--foreground); font-weight: 600; }
+  & :is(select, textarea, input) { font-weight: 400; background: var(--card); border-color: var(--edge); }
+  & textarea { resize: none; padding: .75rem; line-height: 1.55; }
+  & textarea::placeholder { color: var(--muted-foreground); }
+  & #view-compose { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  & #setup-banner { grid-column: 1 / -1; align-self: start; background: var(--card); }
+  & #setup-banner:not([hidden]) ~ .source-card { display: none; }
+  & .source-card, & .notebook { overflow: auto; overscroll-behavior: contain; }
+  & .source-card { display: flex; flex-direction: column; gap: 10px; background: var(--glass); }
+  & .source-card > .card-head { padding-bottom: 8px; border-bottom: 1px solid var(--border); flex: none; }
+  & .browser-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; flex: none; }
+  & .browser-device-row { grid-column: 1 / -1; display: flex; gap: 6px; align-items: center; }
+  & .browser-device-row .select { display: flex; gap: .7rem; align-items: center; }
+  & .browser-device-row select { padding-block: .35rem; font-size: .83rem; }
+  & .recorder { display: flex; flex-wrap: wrap; gap: 6px; justify-content: start; padding: 0; align-items: center; }
+  & .recorder:has(#status[data-quiet]) { display: none; }
+  & .status { text-align: left; min-height: 0; font-size: .8rem; }
+  & #browser-level { margin-left: auto; width: 5rem; height: .6rem; }
+  & .source-transcript { padding: 0; border: 0; grid-template-rows: auto minmax(0, 1fr); flex: 1 0 9rem; }
+  & #browser-transcript { height: 100%; }
+  & #view-compose[data-state="recording"] #browser-transcript.scrolled { mask-image: linear-gradient(transparent, #000 1.2rem); }
+  & #view-compose[data-state="recording"] #browser-transcript { border-color: var(--destructive); }
+  & .source-card > .select { flex: none; gap: 8px; }
+  & #browser-prompt { height: clamp(5rem, 13vh, 9rem); }
+  & .browser-transcript-actions { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+  & #run { min-width: 7rem; }
+  & .notebook { grid-template: minmax(0, 1fr) / minmax(0, 1fr); background: var(--nb-sheet); }
+  & .browser-draft, & .notebook-pages, & .nb-sheet { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); margin: 0; }
+  & .browser-draft { min-height: 0; gap: 8px; }
+  & .browser-draft h3 { font-size: 1rem; }
+  & .nb-sheet { background: var(--nb-paper); border-color: var(--nb-border); }
+  & .nb-sheet-head { padding: .5rem .75rem; }
+  & .nb-paper { min-height: 0; overflow: auto; padding: 1rem 1.2rem; border-left-width: 3px; line-height: 1.7; background-color: var(--nb-paper); }
+  & #browser-draft-text:empty::after { content: "Your draft will appear here as you speak."; color: var(--muted-foreground); }
+  & .nb-tabs { flex-wrap: wrap; max-height: 5rem; scrollbar-width: thin; }
+  & .nb-tabs button { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+  & .nb-sheet-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+  & .nb-tabs::-webkit-scrollbar { display: block; height: .4rem; }
+  & :is(#view-profiles, #view-settings, #view-history) { max-width: 72rem; width: 100%; margin-inline: auto; align-content: start; overflow: auto; padding: 0 4px 1rem; }
+  & #view-profiles { grid-template-columns: minmax(15rem, 2fr) minmax(0, 3fr); align-items: start; grid-template-rows: auto minmax(0, 1fr); }
+  & #view-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  & :is(#view-settings, #view-profiles) > .card-head, & .about-card { grid-column: 1 / -1; }
+  & #profile-list, & #profile-form { max-height: 100%; overflow: auto; padding: .75rem; }
+  & .profile-row { overflow-wrap: anywhere; }
+  & #view-history { grid-template-rows: auto minmax(0, 1fr); }
+  & #history { overflow-y: auto; align-content: start; grid-auto-rows: max-content; }
+  & .history > li { min-width: 0; }
+  & .output, & .badge, & .history .h-body { border-color: var(--border); background: var(--glass); }
+  & .output-text { overflow-wrap: anywhere; }
+  & .cfg-feedback[data-tone], & .nb-sheet[data-state="failed"] { background: var(--muted); border-color: var(--edge); }
+  & .sheet { place-items: center; }
+  & .toast { max-width: calc(100% - 2rem); overflow-wrap: anywhere; }
+  & .tabs[inert] { opacity: .7; }
+  & .sheet-body { max-width: 42rem; }
+}
+@media (hover: hover) {
+  html.studio :is(.btn-ghost, .icon-btn, .profile-row, .tabs button):enabled:hover { background: var(--muted); border-color: var(--edge); }
+  html.studio :is(.btn-primary, .record):enabled:hover { filter: brightness(1.09); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html.studio :is(.btn-ghost, .icon-btn, .btn-primary, .record) { transition: transform 150ms ease-out, background-color 120ms; }
+  html.studio button:enabled:active { transform: scale(.96); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html.studio .record { transition: none; transform: none; }
+}
+@media (max-height: 660px) and (min-width: 820px) {
+  html.studio main { padding: 8px; gap: 8px; }
+  html.studio .source-card, html.studio .browser-controls { gap: 6px; }
+  html.studio .card { padding: 10px; }
+  html.studio .source-transcript { flex-basis: 7rem; }
+}
+@media (max-width: 950px) {
+  html.studio .top .sub { display: none; }
+}
+@media (max-width: 819px) {
+  html.studio main { height: auto; min-height: 100dvh; padding: 10px; gap: 10px; align-content: start; grid-template-rows: auto auto; }
+  html.studio .top { grid-template-columns: 1fr auto; padding: 8px 10px; }
+  html.studio .top-actions { grid-area: 1 / 2; }
+  html.studio .tabs { grid-column: 1 / -1; }
+  html.studio .tabs button { min-height: 40px; padding-inline: 4px; }
+  html.studio :is(#view-compose, #view-settings, #view-profiles) { grid-template-columns: minmax(0, 1fr); }
+  html.studio .notebook { min-height: 19rem; max-height: 65dvh; }
+  html.studio .source-transcript { flex-basis: 12rem; }
+  html.studio #view-compose[data-state="recording"] .notebook { grid-row: 1; min-height: 12rem; max-height: 34dvh; }
+  html.studio #view-compose[data-state="recording"] .source-card > :is(.select, .browser-controls, .browser-transcript-actions) { display: none; }
+  html.studio :is(.icon-btn, .record) { width: 44px; height: 44px; }
+  html.studio .card { padding: 10px; }
+  html.studio .btn-group { gap: 4px; }
+  html.studio .tabs button { font-size: .77rem; }
+}

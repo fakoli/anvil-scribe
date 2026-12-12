@@ -1,4 +1,3 @@
-import { createGMPlugin, opusRecordingToOgg } from './vendor/gm-plugin-web-sdk.esm.js';
 import { pageText, paginate } from './paging.js';
 import {
   CONFIG_STORAGE_KEY,
@@ -21,7 +20,13 @@ const PREVIEW_TIMEOUT_MS = 8000;
 const GLASSES_CHARS = 280; // live text only: ~7 wrapped lines on the 600x350 card; results page instead
 const HUD_MAX_RETRIES = 6;
 
-const gm = createGMPlugin();
+const studio = new URLSearchParams(location.search).get('studio') === '1';
+document.documentElement.classList.toggle('studio', studio);
+let gm, opusRecordingToOgg;
+let dictation = null;
+let provisionedProfile = null;
+let provisionedUrl = '';
+let theme = 'system';
 const $ = (id) => document.getElementById(id);
 
 const PILL_TEXT = {
@@ -108,6 +113,7 @@ const isConfigured = () => Boolean(config.serverUrl);
 async function storageGet(key) {
   if (!storageAvailable) return null;
   try {
+    if (studio) return JSON.parse(localStorage.getItem(key));
     const res = await gm.storage.get(key);
     return res?.value ?? null;
   } catch {
@@ -118,7 +124,10 @@ async function storageGet(key) {
 async function storageSet(key, value) {
   if (!storageAvailable) return false;
   try {
-    await gm.storage.set(key, value);
+    if (studio) {
+      if (key !== CONFIG_STORAGE_KEY) return false;
+      localStorage.setItem(key, JSON.stringify({ ...value, theme }));
+    } else await gm.storage.set(key, value);
     return true;
   } catch {
     return false;
@@ -128,7 +137,8 @@ async function storageSet(key, value) {
 async function storageRemove(key) {
   if (!storageAvailable) return false;
   try {
-    await gm.storage.remove(key);
+    if (studio) localStorage.removeItem(key);
+    else await gm.storage.remove(key);
     return true;
   } catch {
     return false;
@@ -142,6 +152,11 @@ function showGlassesConnection(connected) {
 }
 
 function applyDisplayPreferences() {
+  if (studio) {
+    const preferDark = matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.dataset.theme = theme === 'system' ? (preferDark ? 'dark' : 'light') : theme;
+    $('browser-theme').value = theme;
+  }
   const scale = TEXT_SCALE_VALUES[config.textScale] || '1';
   document.documentElement.style.setProperty('--text-scale', scale);
   $('rewrite').dataset.ruled = String(config.ruledPaper !== false);
@@ -159,19 +174,20 @@ function updateConnectionChrome(status = null) {
   const foot = $('foot');
   if (!isConfigured()) {
     dot.dataset.state = 'unconfigured';
-    sub.textContent = 'Offline · configure your server';
+    sub.textContent = studio ? 'Offline' : 'Offline · configure your server';
     foot.textContent = 'Configure your own Anvil Scribe server in Settings. Nothing is sent until you connect.';
     return;
   }
   const host = formatHostLabel(config.serverUrl);
   if (status === 'error') {
     dot.dataset.state = 'error';
-    sub.textContent = `Unable to reach ${host}`;
+    sub.textContent = studio ? 'Disconnected' : `Unable to reach ${host}`;
   } else {
     dot.dataset.state = 'connected';
-    sub.textContent = `Connected · ${host}`;
+    sub.textContent = studio ? 'Connected' : `Connected · ${host}`;
   }
-  foot.textContent = `Audio and text go only to ${host}. Nothing is sent to MemoMind or a third-party cloud.`;
+  foot.textContent = studio ? `Audio and text go to ${host}.`
+    : `Audio and text go only to ${host}. Nothing is sent to MemoMind or a third-party cloud.`;
 }
 
 function updateTabCounts() {
@@ -185,6 +201,7 @@ async function api(path, {
   method = 'GET',
   json,
   body,
+  headers = {},
   timeoutMs = 15000,
   baseUrl = config.serverUrl,
   token = apiKey,
@@ -198,7 +215,7 @@ async function api(path, {
       method,
       credentials: 'omit',
       redirect: 'error',
-      headers: buildAuthHeaders(token, extra),
+      headers: buildAuthHeaders(token, { ...headers, ...extra }),
       signal: controller.signal,
     };
     if (json !== undefined) init.body = JSON.stringify(json);
@@ -208,12 +225,13 @@ async function api(path, {
     if (!response.ok) {
       const error = new Error(data?.error || `server answered HTTP ${response.status}`);
       error.status = response.status;
+      error.data = data;
       throw error;
     }
     return data;
   } catch (error) {
-    if (error.name === 'AbortError' && controller.signal.reason === 'timeout') {
-      error.message = 'Result not yet confirmed: the server did not answer in time.';
+    if (controller.signal.reason === 'timeout') {
+      throw new Error('The server did not answer in time. Check History before repeating a save.');
     }
     throw error;
   } finally {
@@ -291,6 +309,7 @@ function clearHudRetry() {
 
 // Serialized single text card on the glasses. Failures here must never lose the recording itself.
 function showOnGlasses(text, paging = false) {
+  if (studio) return Promise.resolve();
   if (!paging) pager = null;
   lastHud = { text, paging };
   if (closed) return Promise.resolve();
@@ -355,6 +374,11 @@ function oggFromFrames(start = 0) {
 }
 
 function setLive(text, mode) {
+  if (studio) {
+    $('browser-transcript').value = mode === 'placeholder' ? '' : text;
+    if (mode !== 'streaming') $('browser-transcript').scrollTop = 0;
+    return;
+  }
   const live = $('live');
   live.textContent = text;
   live.className = `live-text ${mode}`;
@@ -366,10 +390,21 @@ function setState(next, message, pillState = next) {
   button.dataset.state = next;
   button.disabled = closed || !isConfigured() || next === 'uploading' || next === 'starting';
   button.setAttribute('aria-label', next === 'recording' ? 'Stop and transcribe' : 'Start recording');
+  if (studio) {
+    button.setAttribute('aria-pressed', String(next === 'recording'));
+    button.title = next === 'recording' ? 'Stop and save' : 'Start recording';
+    button.setAttribute('aria-label', button.title);
+    $('view-compose').dataset.state = next;
+    $('browser-import').hidden = $('new-memo').hidden = next === 'recording';
+    $('timer').parentElement.hidden = next !== 'recording';
+    $('browser-cancel').hidden = next !== 'recording';
+    $('browser-level').hidden = next !== 'recording';
+  }
   $('rec-wave').hidden = next !== 'recording';
   $('pill').dataset.state = pillState;
   $('pill').textContent = PILL_TEXT[pillState] ?? pillState;
   if (message !== undefined) $('status').textContent = message;
+  if (studio) $('status').toggleAttribute('data-quiet', message === 'Ready');
   updateRunButton();
   updateRerunButton();
 }
@@ -601,6 +636,7 @@ function fail(error) {
 async function toggleRecording() {
   if (state !== 'idle' && state !== 'recording') return;
   if (!isConfigured()) return;
+  if (studio) return state === 'recording' ? finishDictation() : startDictation();
   try {
     if (state === 'recording') await stopRecording();
     else await startRecording();
@@ -611,17 +647,32 @@ async function toggleRecording() {
 
 // ---------- Compose Source & Notebook (desktop studio parity) ----------
 
+function profileLabel(output) {
+  if (output.profileLabel && output.profileLabel !== output.profile) return output.profileLabel;
+  if (output.profile === 'freeform') return 'Freeform';
+  return profiles.find(profile => profile.id === output.profile)?.label || output.profile || 'Rewrite';
+}
+
 function targetLabel(targetId) {
   return targets.find((t) => t.id === targetId)?.label || targetId || '';
 }
 
 function updateRerunButton() {
   const entry = notebookEntries[activeOutputIndex];
-  $('nb-rerun').disabled = !entry || entry.state === 'pending' || state !== 'idle' || !isConfigured();
+  if (studio) {
+    const remove = $('browser-delete-output');
+    remove.hidden = !entry?.id || !!entry.state;
+    remove.disabled = state !== 'idle' || transcriptEdited() || !!dictation || !scribeServer;
+  }
+  $('nb-rerun').disabled = (studio && (transcriptEdited() || !!dictation)) || !entry || entry.state === 'pending' || state !== 'idle' || !isConfigured();
 }
 
 function renderNotebook({ preserveFocus = false } = {}) {
   const container = $('notebook-pages');
+  if (studio) {
+    $('browser-draft').hidden = notebookEntries.length > 0;
+    $('browser-draft-copy').hidden = notebookEntries.length > 0 || !$('browser-draft-text').textContent;
+  }
   if (!notebookEntries.length) {
     container.hidden = true;
     $('notebook-tabs').replaceChildren();
@@ -638,13 +689,14 @@ function renderNotebook({ preserveFocus = false } = {}) {
   container.hidden = false;
   const tabs = $('notebook-tabs');
   tabs.replaceChildren(...notebookEntries.map((entry, idx) => {
-    const label = entry.profileLabel || entry.profile || 'Rewrite';
+    const label = profileLabel(entry);
     const tLabel = targetLabel(entry.target);
     const selected = idx === activeOutputIndex;
     const tab = Object.assign(document.createElement('button'), {
       id: `nb-tab-${idx}`,
       type: 'button',
-      textContent: tLabel ? `${label} · ${tLabel}` : label,
+      title: tLabel ? `${label} · ${tLabel}` : label,
+      textContent: studio ? `${idx + 1} · ${label}` : tLabel ? `${label} · ${tLabel}` : label,
     });
     tab.setAttribute('role', 'tab');
     tab.setAttribute('aria-selected', String(selected));
@@ -665,24 +717,34 @@ function renderNotebook({ preserveFocus = false } = {}) {
   const sheet = $('notebook-sheet');
   sheet.setAttribute('aria-labelledby', `nb-tab-${activeOutputIndex}`);
   sheet.dataset.state = current.state || 'ready';
-  $('nb-title').textContent = current.profileLabel || current.profile || 'Rewrite';
-  $('nb-meta').textContent = [targetLabel(current.target), current.ms ? `${(current.ms / 1000).toFixed(1)} s` : ''].filter(Boolean).join(' · ');
+  $('nb-title').textContent = studio ? targetLabel(current.target) : profileLabel(current);
+  $('nb-meta').textContent = [studio ? '' : targetLabel(current.target), current.ms ? `${(current.ms / 1000).toFixed(1)} s` : ''].filter(Boolean).join(' · ');
   $('nb-text').textContent = current.text || '';
   const ready = !current.state;
   $('nb-copy').hidden = !ready;
   $('nb-share').hidden = !(ready && CAN_SHARE);
-  $('nb-hud').hidden = !ready;
+  $('nb-hud').hidden = studio || !ready;
   $('nb-rerun').hidden = current.state === 'pending' || !current.profile;
   updateRerunButton();
 }
 
-function loadIntoComposeView(memo) {
+function loadIntoComposeView(memo, restoreSelection = true) {
   currentMemo = memo;
+  memo.outputs ??= [];
+  if (studio) {
+    $('browser-draft-text').textContent = '';
+    const last = memo.outputs?.at(-1);
+    if (restoreSelection && last && (last.profile === 'freeform' || profiles.some(p => p.id === last.profile))) {
+      selectStudioProfile(last.profile);
+      if (last.profile === 'freeform') $('browser-prompt').value = last.steering || '';
+      if (targets.some(t => t.id === last.target)) $('target').value = last.target;
+    }
+  }
   $('new-memo').hidden = false;
   setLive(memo.transcript ?? NO_TRANSCRIPT, memo.transcript == null ? 'placeholder' : 'final');
   $('copy-raw').hidden = !memo.transcript;
   $('share-raw').hidden = !(memo.transcript && CAN_SHARE);
-  $('rewrite').hidden = !scribeServer || memo.transcript == null;
+  $('rewrite').hidden = !scribeServer || (!studio && memo.transcript == null);
   notebookEntries = (memo.outputs || []).map((o) => ({ ...o }));
   activeOutputIndex = notebookEntries.length - 1;
   renderNotebook();
@@ -693,18 +755,23 @@ function resetComposeView({ updateGlasses = true } = {}) {
   currentMemo = null;
   pendingUpload = null;
   $('retry').hidden = true;
-  $('new-memo').hidden = true;
+  $('new-memo').hidden = !studio;
+  if (studio) {
+    $('browser-draft-text').textContent = '';
+    $('browser-download').hidden = true;
+  }
   $('timer').textContent = '0:00';
   setLive('Your words appear here as you speak.', 'placeholder');
   $('copy-raw').hidden = true;
   $('share-raw').hidden = true;
-  $('rewrite').hidden = true;
+  $('rewrite').hidden = !studio || !scribeServer;
   notebookEntries = [];
   activeOutputIndex = -1;
   renderNotebook();
   updateRunButton();
   if (updateGlasses && state === 'idle' && isConfigured()) {
-    $('status').textContent = 'Tap the mic or press the glasses button.';
+    if (studio) setState('idle', 'Ready');
+    else $('status').textContent = 'Tap the mic or press the glasses button.';
     void showReady();
   }
 }
@@ -713,14 +780,15 @@ function outputCard(output) {
   const li = Object.assign(document.createElement('li'), { className: 'output' });
   const head = Object.assign(document.createElement('div'), { className: 'output-head' });
   const title = document.createElement('div');
-  title.append(Object.assign(document.createElement('strong'), { textContent: output.profileLabel || output.profile }));
+  title.append(Object.assign(document.createElement('strong'), { textContent: profileLabel(output) }));
   const meta = Object.assign(document.createElement('span'), { className: 'output-meta' });
   meta.textContent = [targetLabel(output.target), output.ms ? `${(output.ms / 1000).toFixed(1)} s` : ''].filter(Boolean).join(' · ');
   title.append(meta);
   const actions = Object.assign(document.createElement('div'), { className: 'btn-group' });
   const hudBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'btn-ghost', textContent: 'HUD', title: 'Show on glasses' });
   hudBtn.addEventListener('click', () => { void showResult(output.text); toast('Shown on glasses'); });
-  actions.append(hudBtn, copyButton(() => output.text, output.profileLabel || 'text'));
+  if (!studio) actions.append(hudBtn);
+  actions.append(copyButton(() => output.text, output.profileLabel || 'text'));
   head.append(title, actions);
   li.append(head, Object.assign(document.createElement('p'), { className: 'output-text', textContent: output.text }));
   return li;
@@ -754,13 +822,14 @@ function renderProfileChips() {
 
 function renderTargets(select, withDefault = false) {
   const options = targets.map((target) => Object.assign(document.createElement('option'), {
-    value: target.id, textContent: target.detail ? `${target.label} (${target.detail})` : target.label, selected: !withDefault && !!target.default,
+    value: target.id, title: target.detail || '', textContent: !studio && target.detail ? `${target.label} (${target.detail})` : target.label, selected: !withDefault && !!target.default,
   }));
   if (withDefault) options.unshift(Object.assign(document.createElement('option'), { value: '', textContent: 'Server default' }));
   select.replaceChildren(...options);
 }
 
 function updateRunButton() {
+  if (studio) return updateStudioControls();
   $('run').disabled = !(currentMemo && selectedProfile && state === 'idle' && isConfigured());
 }
 
@@ -768,9 +837,17 @@ async function runRewrite(memo = currentMemo, profileId = selectedProfile, targe
   if (!memo || !profileId || !isConfigured() || state !== 'idle') return;
   const gen = configGeneration;
   const profile = profiles.find((p) => p.id === profileId);
+  const payload = { profile: profileId, target: targetId };
+  if (studio) {
+    const settings = replaceIndex >= 0 ? notebookEntries[replaceIndex] : null;
+    payload.steering = settings?.steering ?? (profileId === 'freeform' ? $('browser-prompt').value.trim() : '');
+    payload.expectedRevision = memo.transcriptRevision;
+    setState('uploading', 'Rewriting…');
+  }
   const pendingEntry = {
     profile: profileId,
     profileLabel: profile?.label || profileId,
+    steering: payload.steering,
     target: targetId,
     text: 'Rewriting on your server…',
     state: 'pending',
@@ -789,7 +866,8 @@ async function runRewrite(memo = currentMemo, profileId = selectedProfile, targe
   rewriteAbort = controller;
   try {
     const { output } = await api(`/v1/memos/${encodeURIComponent(memo.id)}/process`, {
-      method: 'POST', json: { profile: profileId, target: targetId }, timeoutMs: PROCESS_TIMEOUT_MS, controller,
+      method: 'POST', json: payload, timeoutMs: PROCESS_TIMEOUT_MS, controller,
+      headers: studio ? { 'Idempotency-Key': crypto.randomUUID() } : {},
     });
     if (closed || gen !== configGeneration) return;
     memo.outputs.push(output);
@@ -817,6 +895,7 @@ async function runRewrite(memo = currentMemo, profileId = selectedProfile, targe
   } finally {
     if (rewriteAbort === controller) rewriteAbort = null;
     if (gen === configGeneration && !closed) {
+      if (studio) setState('idle', notebookEntries[activeOutputIndex]?.state === 'failed' ? 'Rewrite failed' : 'Saved');
       updateRunButton();
       updateRerunButton();
     }
@@ -859,7 +938,7 @@ function renderHistory(memos) {
       const badges = Object.assign(document.createElement('span'), { className: 'h-badges' });
       const seen = new Set();
       for (const out of memo.outputs) {
-        const label = out.profileLabel || out.profile;
+        const label = profileLabel(out);
         if (!label || seen.has(label)) continue;
         seen.add(label);
         badges.append(Object.assign(document.createElement('span'), { className: 'badge', textContent: label }));
@@ -882,16 +961,25 @@ function renderHistory(memos) {
     const actions = Object.assign(document.createElement('div'), { className: 'h-actions' });
     const openCompose = Object.assign(document.createElement('button'), { type: 'button', className: 'btn-ghost', textContent: 'Open in Compose' });
     openCompose.disabled = memo.transcript == null;
-    openCompose.addEventListener('click', () => { loadIntoComposeView(memo); showTab('compose'); });
+    openCompose.addEventListener('click', () => {
+      if (studio && !canReplaceMemo()) return;
+      loadIntoComposeView(memo);
+      showTab('compose');
+    });
     const remove = Object.assign(document.createElement('button'), { type: 'button', className: 'btn-ghost danger', textContent: 'Delete' });
     remove.addEventListener('click', async () => {
       if (remove.dataset.armed !== 'true') { remove.dataset.armed = 'true'; remove.textContent = 'Confirm delete'; return; }
+      if (studio && currentMemo?.id === memo.id && !canReplaceMemo()) return;
+      const gen = configGeneration;
+      remove.disabled = true;
       try {
         await api(`/v1/memos/${encodeURIComponent(memo.id)}`, { method: 'DELETE' });
+        if (gen !== configGeneration) return;
         if (currentMemo?.id === memo.id) resetComposeView();
         toast('Deleted');
         void loadHistory(configGeneration);
       } catch (error) { toast(`Delete failed: ${error.message}`); }
+      finally { remove.disabled = false; }
     });
     actions.append(openCompose, remove);
     body.append(outputs, actions);
@@ -925,6 +1013,7 @@ function renderProfileList() {
 
 function openProfileForm(profile = null) {
   editing = profile;
+  if (studio) $('browser-new-profile-copy').hidden = !profile || !!profile.builtin;
   const builtin = !!profile?.builtin;
   $('form-title').textContent = !profile ? 'New profile' : builtin ? `${profile.label} (built-in — saves as custom copy)` : `Edit ${profile.label}`;
   $('f-label').value = profile ? (builtin ? `${profile.label} (copy)` : profile.label) : '';
@@ -946,28 +1035,40 @@ async function saveProfile(event) {
   event.preventDefault();
   const payload = { label: $('f-label').value.trim(), description: $('f-desc').value.trim(), prompt: $('f-prompt').value.trim(), target: $('f-target').value || null };
   if (!payload.label || !payload.prompt) return toast('Name and prompt are required');
+  if ($('f-save').disabled) return;
+  const gen = configGeneration;
+  const original = editing;
+  $('f-save').disabled = true;
   try {
     if (editing && !editing.builtin) await api(`/v1/memos/profiles/${encodeURIComponent(editing.id)}`, { method: 'PUT', json: payload });
     else await api('/v1/memos/profiles', { method: 'POST', json: payload });
-    $('profile-form').hidden = true;
+    if (gen !== configGeneration) return;
+    if (editing === original) $('profile-form').hidden = true;
     toast('Profile saved');
-    await loadProfiles(configGeneration);
+    await loadProfiles(gen);
   } catch (error) { toast(`Save failed: ${error.message}`); }
+  finally { $('f-save').disabled = false; }
 }
 
 async function deleteProfile() {
   if (!editing || editing.builtin) return;
   const button = $('f-delete');
   if (button.dataset.armed !== 'true') { button.dataset.armed = 'true'; button.textContent = 'Confirm delete'; return; }
+  const gen = configGeneration;
+  const original = editing;
+  button.disabled = true;
   try {
-    await api(`/v1/memos/profiles/${encodeURIComponent(editing.id)}`, { method: 'DELETE' });
-    $('profile-form').hidden = true;
-    if (selectedProfile === editing.id) selectedProfile = null;
-    editing = null;
+    await api(`/v1/memos/profiles/${encodeURIComponent(original.id)}`, { method: 'DELETE' });
+    if (gen !== configGeneration) return;
+    if (editing === original) {
+      $('profile-form').hidden = true;
+      editing = null;
+    }
+    if (selectedProfile === original.id) selectedProfile = null;
     toast('Profile deleted');
     await loadProfiles(configGeneration);
   } catch (error) { toast(`Delete failed: ${error.message}`); }
-  finally { button.dataset.armed = 'false'; button.textContent = 'Delete'; }
+  finally { button.disabled = false; button.dataset.armed = 'false'; button.textContent = 'Delete'; }
 }
 
 function clearServerLists() {
@@ -1010,11 +1111,17 @@ async function loadProfiles(gen = configGeneration) {
       api('/v1/memos/targets', { timeoutMs: 6000, controller }),
     ]);
     if (closed || gen !== configGeneration) return 'stale';
+    const previousProfile = studio && profiles.find(profile => profile.id === selectedProfile);
+    const refreshed = previousProfile && p?.profiles?.find(profile => profile.id === selectedProfile);
+    if (refreshed && $('browser-prompt').value === previousProfile.prompt) {
+      $('browser-prompt').value = refreshed.prompt;
+      if (refreshed.target && previousProfile.target !== refreshed.target) $('target').value = refreshed.target;
+    }
     profiles = p?.profiles || [];
     targets = t?.targets || [];
     scribeServer = profiles.length > 0 && targets.length > 0;
     status = scribeServer ? 'scribe' : 'basic';
-    if (!profiles.some((prof) => prof.id === selectedProfile)) selectedProfile = null;
+    if (!(studio && selectedProfile === 'freeform') && !profiles.some((prof) => prof.id === selectedProfile)) selectedProfile = null;
     updateConnectionChrome('connected');
   } catch (error) {
     if (closed || gen !== configGeneration || controller.signal.reason === 'superseded' || controller.signal.reason === 'reset') {
@@ -1039,11 +1146,13 @@ async function loadProfiles(gen = configGeneration) {
     }
   }
   $('tabs').hidden = !scribeServer || settingsOpen;
-  $('rewrite').hidden = !(scribeServer && currentMemo && currentMemo.transcript != null);
+  $('rewrite').hidden = !(scribeServer && (studio || currentMemo?.transcript != null));
   updateTabCounts();
   if (scribeServer) {
-    renderProfileChips();
+    const previousTarget = $('target').value;
     renderTargets($('target'));
+    if (studio) renderStudioProfiles(previousTarget);
+    else renderProfileChips();
     renderProfileList();
   }
   updateRunButton();
@@ -1073,7 +1182,8 @@ function syncKeyBadge() {
 }
 
 function populateSettingsForm() {
-  $('cfg-server-url').value = config.serverUrl;
+  $('cfg-server-url').value = config.serverUrl || provisionedUrl;
+  if (studio) $('cfg-server-url').readOnly = !!provisionedUrl;
   $('cfg-api-key').value = '';
   $('cfg-remember-key').checked = config.rememberKey;
   pendingClearKey = false;
@@ -1115,7 +1225,8 @@ function showTab(name) {
 function readCandidateSettings() {
   const urlRes = validateServerUrl($('cfg-server-url').value, { required: true });
   if (!urlRes.ok) return { ok: false, error: urlRes.error };
-  const keyRes = validateApiKey($('cfg-api-key').value, { label: 'API key' });
+  if (studio && provisionedUrl && provisionedUrl !== urlRes.url) return { ok: false, error: 'Use the configured Scribe server.' };
+  const keyRes = validateApiKey(studio ? '' : $('cfg-api-key').value, { label: 'API key' });
   if (!keyRes.ok) return { ok: false, error: keyRes.error };
   // Never replay an existing secret across a different origin.
   const sameOrigin = Boolean(config.serverUrl) && urlOrigin(urlRes.url) === urlOrigin(config.serverUrl);
@@ -1123,7 +1234,7 @@ function readCandidateSettings() {
   const nextConfig = {
     ...config,
     serverUrl: urlRes.url,
-    rememberKey: $('cfg-remember-key').checked,
+    rememberKey: !studio && $('cfg-remember-key').checked,
   };
   return { ok: true, config: nextConfig, key: nextKey };
 }
@@ -1156,6 +1267,7 @@ async function saveSettings(event) {
   try {
     userMutatedSettings = true;
     const urlChanged = parsed.config.serverUrl !== config.serverUrl;
+    if (studio && urlChanged && !canReplaceMemo()) return;
     const keyChanged = parsed.key !== apiKey;
     const needsReconnect = urlChanged || keyChanged || !scribeServer;
     let gen = configGeneration;
@@ -1204,8 +1316,11 @@ async function saveSettings(event) {
 
     if (status === 'scribe') {
       void loadHistory(gen);
-      setState('idle', 'Tap the mic or press the glasses button.');
+      setState('idle', studio ? 'Ready' : 'Tap the mic or press the glasses button.');
       void showReady();
+    } else if (studio) {
+      $('setup-banner').hidden = false;
+      setState('idle', 'Check the Scribe server and its profiles in Settings.', 'error');
     } else if (status === 'basic') {
       setState('idle', 'Connected for voice dictation.');
       void showReady();
@@ -1225,6 +1340,7 @@ async function resetSettings() {
     button.textContent = 'Confirm reset';
     return;
   }
+  if (studio && !canReplaceMemo()) { button.dataset.armed = 'false'; button.textContent = 'Reset'; return; }
   userMutatedSettings = true;
   configGeneration += 1;
   await teardownActiveWork();
@@ -1313,6 +1429,361 @@ function wireArrowNav(container, selector) {
   });
 }
 
+// Browser Studio uses the same API, notebook, profiles and history as the glasses client.
+function transcriptEdited() {
+  return $('browser-transcript').value !== (currentMemo?.transcript ?? '');
+}
+
+function canReplaceMemo() {
+  if (state !== 'idle') return false;
+  if (dictation || transcriptEdited()) {
+    if (!confirm('Discard unsaved changes to this memo?')) return false;
+    if (dictation) void dictation.cancel();
+    dictation = null;
+    $('browser-download').hidden = true;
+    $('retry').hidden = true;
+  }
+  return true;
+}
+
+function studioInstructions() {
+  const prompt = $('browser-prompt').value.trim();
+  const preset = profiles.find(p => p.id === selectedProfile);
+  return preset && prompt === preset.prompt?.trim()
+    ? { profile: preset.id, steering: '' }
+    : { profile: 'freeform', steering: prompt };
+}
+
+function updateStudioControls() {
+  const busy = state !== 'idle';
+  const locked = busy || !!dictation;
+  const connected = isConfigured() && scribeServer;
+  const transcript = $('browser-transcript').value.trim();
+  const instructions = studioInstructions();
+  const tooLong = new TextEncoder().encode(instructions.steering).length > 2048;
+  $('browser-prompt').setCustomValidity(tooLong ? 'Shorten instructions to 2,048 UTF-8 bytes.' : '');
+  const valid = !tooLong && (instructions.profile !== 'freeform' || !!instructions.steering);
+  const canFormat = connected && valid && !!$('target').value;
+  $('record').disabled = state !== 'recording' && (locked || !canFormat || transcriptEdited());
+  $('run').disabled = locked || !canFormat || !transcript;
+  $('browser-save-text').disabled = locked || !connected || !transcript || !transcriptEdited();
+  $('browser-transcript').readOnly = locked || !connected;
+  $('copy-raw').hidden = !transcript;
+  $('share-raw').hidden = !CAN_SHARE || !transcript;
+  $('browser-import').disabled = locked || !connected || transcriptEdited();
+  $('browser-sync').disabled = locked || !isConfigured();
+  $('browser-disconnect').disabled = !isConfigured() || locked;
+  $('new-memo').disabled = busy;
+  $('btn-settings').disabled = busy;
+  $('retry').disabled = busy;
+  $('tabs').inert = busy;
+  $('browser-cancel').disabled = state !== 'recording';
+  for (const field of ['browser-profile', 'browser-prompt', 'browser-mic', 'browser-devices', 'target']) {
+    $(field).disabled = locked || !connected;
+  }
+  $('browser-draft-copy').hidden = notebookEntries.length > 0 || !$('browser-draft-text').textContent;
+  for (const id of ['browser-profile', 'target', 'browser-mic']) {
+    $(id).title = $(id).selectedOptions[0]?.text || '';
+  }
+  updateRerunButton();
+}
+
+function selectStudioProfile(id, reset = true) {
+  const preset = profiles.find(p => p.id === id);
+  selectedProfile = preset?.id ?? 'freeform';
+  $('browser-profile').value = selectedProfile;
+  if (reset) {
+    $('browser-prompt').value = preset?.prompt || '';
+    $('browser-prompt').scrollTop = 0;
+    if (preset?.target) $('target').value = preset.target;
+  }
+  updateStudioControls();
+}
+
+function renderStudioProfiles(previousTarget) {
+  const select = $('browser-profile');
+  select.replaceChildren(new Option('Freeform', 'freeform'), ...profiles.map(p => new Option(p.label, p.id)));
+  const keep = !!selectedProfile;
+  if (keep && targets.some(t => t.id === previousTarget)) $('target').value = previousTarget;
+  selectStudioProfile(selectedProfile || provisionedProfile || 'freeform', !keep);
+  $('new-memo').hidden = false;
+}
+
+async function startDictation() {
+  if ($('record').disabled) return;
+  setState('starting', 'Opening microphone…');
+  try {
+    const { createBrowserDictation } = await import('./browser-capture.js');
+    const session = await createBrowserDictation({
+      api, ...studioInstructions(), target: $('target').value, deviceId: $('browser-mic').value,
+      onUpdate({ transcript, draft }) {
+        setLive(transcript, 'streaming');
+        $('browser-transcript').scrollTop = $('browser-transcript').scrollHeight;
+        $('browser-draft-text').textContent = draft;
+        $('browser-draft-copy').hidden = !draft;
+        $('copy-raw').hidden = !transcript;
+      },
+      onLevel(level) { $('browser-level').value = level; },
+      onError(error) { $('status').textContent = `Live update paused. ${error.message}`; },
+      onEnded() { if (state === 'recording') void finishDictation(); },
+    });
+    if (closed) return session.cancel();
+    dictation = session;
+    resetComposeView({ updateGlasses: false });
+    setState('recording', 'Listening…');
+    $('browser-level').title = session.label;
+    startClock();
+  } catch (error) {
+    setState('idle', `Cannot start recording. ${error.message}`, 'error');
+  }
+}
+
+async function finishDictation(retry = false) {
+  if (!dictation || state === 'uploading') return;
+  stopTimers();
+  setState('uploading', 'Finishing and saving…');
+  $('retry').hidden = true;
+  try {
+    const { memo, draft } = await (retry ? dictation.retry() : dictation.stop());
+    dictation = null;
+    $('browser-download').hidden = true;
+    if (memo) loadIntoComposeView(memo);
+    setState('idle', !memo ? 'No audio captured.' : draft ? 'Saved to Scribe.' : 'Audio saved without a draft.');
+    if (memo) void loadHistory();
+  } catch (error) {
+    $('browser-download').hidden = false;
+    $('retry').textContent = 'Retry save';
+    $('retry').hidden = !error.retryable;
+    setState('idle', `Save incomplete. ${error.message}`, 'error');
+  }
+}
+
+async function saveStudioText() {
+  const transcript = $('browser-transcript').value;
+  if (!transcript.trim() || !transcriptEdited()) return currentMemo;
+  setState('uploading', 'Saving transcript…');
+  try {
+    const memo = currentMemo
+      ? await api(`/v1/memos/${encodeURIComponent(currentMemo.id)}/transcript`, {
+        method: 'PATCH', json: { transcript, expectedRevision: currentMemo.transcriptRevision },
+      })
+      : await api('/v1/memos', { method: 'POST', json: { transcript, origin: 'web' } });
+    loadIntoComposeView(memo, false);
+    setState('idle', 'Transcript saved');
+    void loadHistory();
+    return memo;
+  } catch (error) {
+    setState('idle', `Could not save transcript. ${error.message}`, 'error');
+    return null;
+  }
+}
+
+async function rewriteStudioText() {
+  if ($('run').disabled) return;
+  const { profile } = studioInstructions();
+  const memo = await saveStudioText();
+  if (memo) await runRewrite(memo, profile);
+}
+
+async function importStudioAudio(file) {
+  if (!file || $('browser-import').disabled) return;
+  if (!/\.(wav|ogg)$/i.test(file.name) || !file.size || file.size > 25 * 1024 * 1024) {
+    return toast('Choose a WAV or Ogg file up to 25 MB.');
+  }
+  setState('uploading', 'Transcribing…');
+  try {
+    const signature = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
+    const wav = signature.startsWith('RIFF') && signature.endsWith('WAVE');
+    if (!wav && !signature.startsWith('OggS')) throw new Error('Unsupported audio file.');
+    const form = new FormData();
+    form.append('audio', file, wav ? 'import.wav' : 'import.ogg');
+    form.append('origin', 'web');
+    const memo = await api('/v1/memos', { method: 'POST', body: form, timeoutMs: UPLOAD_TIMEOUT_MS });
+    loadIntoComposeView(memo);
+    setState('idle', 'Audio imported');
+    void loadHistory();
+  } catch (error) {
+    setState('idle', `Import failed. ${error.message}`, 'error');
+  }
+}
+
+async function syncStudio() {
+  setState('connecting', 'Connecting…');
+  const result = await loadProfiles();
+  if (result === 'stale') return;
+  const ready = result === 'scribe';
+  $('setup-banner').hidden = ready;
+  setState('idle', ready ? 'Ready' : 'Check your Scribe connection in Settings.', ready ? 'idle' : 'error');
+  if (ready) void loadHistory();
+}
+
+// Keep the controls and their handlers shared. Only their placement changes on desktop.
+function arrangeStudio() {
+  const source = document.querySelector('.source-card');
+  const header = source.querySelector('.btn-group');
+  header.prepend($('record'), $('browser-cancel'));
+  const actions = source.querySelector('.browser-transcript-actions');
+  actions.append($('run'));
+  const transcript = source.querySelector('.source-transcript');
+  source.append($('browser-prompt').parentElement, actions);
+  transcript.querySelector('.btn-group').prepend($('browser-save-text'));
+  $('browser-target-slot').append($('target').closest('label'));
+  const top = document.querySelector('.top');
+  top.insertBefore($('tabs'), top.querySelector('.top-actions'));
+  top.querySelector('.top-actions').prepend($('timer').parentElement);
+  const icons = {
+    copy: 'M9 9h11v12H9z M15 6V3H4v12h2',
+    share: 'M12 15V3m-5 5 5-5 5 5 M5 13H3v8h18v-8h-2',
+    refresh: 'M20 10a8 8 0 1 0-2 7 M20 4v6h-6',
+    save: 'M4 3h12l4 4v14H4z M8 3v6h8V3 M8 21v-8h8v8',
+    upload: 'M12 15V3m-5 5 5-5 5 5 M4 16v4h16v-4',
+    compose: 'M12 4H4v16h16v-8 M10 14l1-4 8-8 3 3-8 8z',
+    trash: 'M3 6h18 M6 6l1 15h10l1-15 M9 6V3h6v3 M10 10v7m4-7v7',
+  };
+  for (const [id, icon, label] of [
+    ['browser-import', 'upload', 'Import WAV or Ogg audio'], ['new-memo', 'compose', 'New memo'],
+    ['browser-devices', 'refresh', 'Find microphones'], ['browser-save-text', 'save', 'Save transcript'],
+    ['copy-raw', 'copy', 'Copy transcript'], ['share-raw', 'share', 'Share transcript'],
+    ['browser-draft-copy', 'copy', 'Copy live draft'], ['nb-copy', 'copy', 'Copy page'],
+    ['nb-share', 'share', 'Share page'], ['nb-rerun', 'refresh', 'Re-run page'],
+    ['browser-delete-output', 'trash', 'Delete page'],
+  ]) {
+    const button = $(id);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const path = document.createElementNS(svg.namespaceURI, 'path');
+    path.setAttribute('d', icons[icon]);
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.append(path);
+    button.replaceChildren(svg);
+    button.classList.add('icon-btn');
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  }
+}
+
+async function startStudio() {
+  storageAvailable = true;
+  arrangeStudio();
+  $('profile-chips').hidden = true;
+  $('browser-draft-text').textContent = '';
+  $('browser-draft-text').setAttribute('aria-live', 'polite');
+  $('browser-draft-text').setAttribute('aria-label', 'Live draft');
+  const saved = await storageGet(CONFIG_STORAGE_KEY);
+  if (['dark', 'light'].includes(saved?.theme)) theme = saved.theme;
+  const provision = await fetch('./config.json', { cache: 'no-store', credentials: 'omit', redirect: 'error' });
+  if (provision.ok) {
+    const settings = await provision.json();
+    const parsed = validateServerUrl(settings.endpoint);
+    if (!parsed.ok) throw new Error(parsed.error);
+    provisionedUrl = parsed.url;
+    provisionedProfile = settings.profile;
+  } else if (provision.status !== 404) throw new Error('Cannot load Studio configuration.');
+  config = normalizeConfig(saved ?? { serverUrl: provisionedUrl });
+  if (provisionedUrl && config.serverUrl) config.serverUrl = provisionedUrl;
+  config.rememberKey = false;
+  applyDisplayPreferences();
+  updateConnectionChrome();
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyDisplayPreferences);
+  $('browser-theme').onchange = () => {
+    theme = $('browser-theme').value;
+    applyDisplayPreferences();
+    void storageSet(CONFIG_STORAGE_KEY, config);
+  };
+  $('browser-profile').onchange = () => selectStudioProfile($('browser-profile').value);
+  $('browser-mic').onchange = updateStudioControls;
+  $('browser-transcript').onscroll = event => {
+    event.target.classList.toggle('scrolled', event.target.scrollTop > 0);
+  };
+  for (const id of ['browser-prompt', 'target', 'browser-transcript']) $(id).oninput = updateStudioControls;
+  $('browser-prompt').addEventListener('input', () => {
+    const prompt = $('browser-prompt');
+    if (!prompt.validity.valid) prompt.reportValidity();
+  });
+  $('browser-save-text').onclick = () => void saveStudioText();
+  $('browser-delete-output').onclick = async () => {
+    const entry = notebookEntries[activeOutputIndex];
+    if (!entry?.id || !currentMemo || $('browser-delete-output').disabled) return;
+    if (!confirm('Delete this Notebook page? Your transcript and other pages will be kept.')) return;
+    setState('uploading', 'Deleting page…');
+    try {
+      const memo = await api(`/v1/memos/${encodeURIComponent(currentMemo.id)}/outputs/${encodeURIComponent(entry.id)}`, { method: 'DELETE' });
+      loadIntoComposeView(memo, false);
+      setState('idle', 'Page deleted.');
+      void loadHistory();
+    } catch (error) {
+      setState('idle', `Could not delete page. ${error.message}`, 'error');
+    }
+  };
+  $('browser-sync').onclick = () => void syncStudio();
+  $('browser-devices').onclick = async () => {
+    setState('starting', 'Finding microphones…');
+    try {
+      const { listMicrophones } = await import('./browser-capture.js');
+      const devices = await listMicrophones();
+      const mic = $('browser-mic');
+      const previous = mic.value;
+      mic.replaceChildren(new Option('System default', ''), ...devices.map(d => new Option(d.label, d.deviceId)));
+      if (devices.some(d => d.deviceId === previous)) mic.value = previous;
+      setState('idle', 'Choose your microphone, then record.');
+    } catch (error) { setState('idle', error.message, 'error'); }
+  };
+  $('browser-cancel').onclick = async () => {
+    if (state !== 'recording') return;
+    stopTimers();
+    setState('uploading', 'Cancelling…');
+    await dictation.cancel();
+    dictation = null;
+    resetComposeView();
+    setState('idle', 'Recording cancelled.');
+  };
+  $('browser-download').onclick = () => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(dictation.recoverAudio());
+    link.download = 'recording.wav';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  };
+  $('browser-draft-copy').onclick = () => void copyText($('browser-draft-text').textContent, 'live draft');
+  $('browser-import').onclick = () => $('browser-file').click();
+  $('browser-file').onchange = () => {
+    const file = $('browser-file').files[0];
+    $('browser-file').value = '';
+    void importStudioAudio(file);
+  };
+  $('browser-new-profile-copy').onclick = () => {
+    editing = null;
+    $('f-label').value += ' (copy)';
+    $('form-title').textContent = 'New profile';
+    $('browser-new-profile-copy').hidden = $('f-delete').hidden = true;
+    $('f-label').focus();
+  };
+  $('browser-disconnect').onclick = () => {
+    $('cfg-reset').dataset.armed = 'true';
+    void resetSettings();
+  };
+  window.addEventListener('beforeunload', event => {
+    if (dictation || transcriptEdited() || state === 'uploading') {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
+  window.addEventListener('keydown', event => {
+    if (!$('copy-sheet').hidden) return;
+    if (event.key === 'Escape' && settingsOpen) return openSettings(false);
+    if (activeTab !== 'compose' || settingsOpen || event.repeat) return;
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      $('run').click();
+    }
+  });
+  if (isConfigured()) await syncStudio();
+  else {
+    $('setup-banner').hidden = false;
+    setState('idle', 'Connect to Scribe to get started.', 'unconfigured');
+  }
+}
+
 // ---------- wiring ----------
 
 $('btn-settings').addEventListener('click', () => openSettings(!settingsOpen));
@@ -1347,16 +1818,22 @@ wireArrowNav($('profile-chips'), 'button[role="radio"]');
 wireArrowNav($('cfg-text-scale'), 'button[role="radio"]');
 
 $('record').addEventListener('click', () => void toggleRecording());
-$('new-memo').addEventListener('click', () => resetComposeView());
-$('history-new-memo').addEventListener('click', () => { resetComposeView(); showTab('compose'); });
+function newMemo() {
+  if (studio && !canReplaceMemo()) return;
+  resetComposeView();
+  showTab('compose');
+}
+$('new-memo').addEventListener('click', newMemo);
+$('history-new-memo').addEventListener('click', newMemo);
 $('retry').addEventListener('click', () => {
+  if (studio && dictation && state === 'idle') return void finishDictation(true);
   if (pendingUpload && state === 'idle' && isConfigured()) {
     void upload(pendingUpload.ogg, pendingUpload.durationMs, pendingUpload.droppedFrames || 0);
   }
 });
-$('copy-raw').addEventListener('click', () => currentMemo && void copyText(currentMemo.transcript, 'transcript'));
-$('share-raw').addEventListener('click', () => currentMemo && void shareText(currentMemo.transcript, 'Anvil Scribe transcript'));
-$('run').addEventListener('click', () => void runRewrite());
+$('copy-raw').addEventListener('click', () => void copyText(studio ? $('browser-transcript').value : currentMemo.transcript, 'transcript'));
+$('share-raw').addEventListener('click', () => void shareText(studio ? $('browser-transcript').value : currentMemo.transcript, 'Anvil Scribe transcript'));
+$('run').addEventListener('click', () => studio ? void rewriteStudioText() : void runRewrite());
 
 $('nb-copy').addEventListener('click', () => {
   const entry = notebookEntries[activeOutputIndex];
@@ -1373,6 +1850,10 @@ $('nb-hud').addEventListener('click', () => {
 $('nb-rerun').addEventListener('click', () => {
   const entry = notebookEntries[activeOutputIndex];
   if (currentMemo && entry?.profile && state === 'idle') {
+    if (studio && entry.profile === 'freeform') {
+      $('browser-prompt').value = entry.steering || '';
+      selectStudioProfile('freeform', false);
+    }
     const replaceIdx = entry.state === 'failed' ? activeOutputIndex : -1;
     void runRewrite(currentMemo, entry.profile, entry.target || $('target').value, replaceIdx);
   }
@@ -1417,6 +1898,10 @@ function handleLifecycle(nextState) {
 
 async function start() {
   try {
+    if (studio) return await startStudio();
+    const sdk = await import('./vendor/gm-plugin-web-sdk.esm.js');
+    gm = sdk.createGMPlugin();
+    opusRecordingToOgg = sdk.opusRecordingToOgg;
     await gm.ready();
     const capabilities = await gm.runtime.getCapabilities();
     storageAvailable = capabilities?.storage !== false;
@@ -1485,7 +1970,7 @@ async function start() {
     if (closed || gen !== configGeneration || status === 'stale') return;
     if (status === 'scribe') {
       void loadHistory(gen);
-      setState('idle', 'Tap the mic or press the glasses button.');
+      setState('idle', studio ? 'Ready' : 'Tap the mic or press the glasses button.');
       void showReady();
     } else if (status === 'basic') {
       setState('idle', 'Connected for voice dictation.');
@@ -1510,6 +1995,7 @@ window.addEventListener('pagehide', () => {
   loadProfilesAbort?.abort('close');
   loadHistoryAbort?.abort('close');
   rewriteAbort?.abort('close');
+  if (dictation) void dictation.cancel().catch(() => {});
   if (capture) void capture.stop().catch(() => {});
   capture = null;
   apiKey = '';
@@ -1517,9 +2003,10 @@ window.addEventListener('pagehide', () => {
   for (const unsub of sdkUnsubs.reverse()) {
     try { unsub?.(); } catch {}
   }
-  if (deviceSubId && gm.device?.unsubscribeEvents) {
+  if (deviceSubId && gm?.device?.unsubscribeEvents) {
     void gm.device.unsubscribeEvents(deviceSubId).catch(() => {});
   }
-  gm.close();
+  if (dictation) void dictation.cancel();
+  gm?.close();
 });
 void start();
