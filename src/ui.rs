@@ -30,7 +30,7 @@ use crate::audio::{AudioError, LiveMicCapture, inspect_audio_file, preview_chunk
 use crate::core::{
     ConnectionMode, DEFAULT_SCALE_INDEX, FIXTURE_IDENTITY, FIXTURE_LIMITS, FREEFORM_PROFILE_ID,
     MemoOrigin, ModelTarget, ProfileInput, RemoteConnectionStatus, RewriteBlocker, RouteMode,
-    LiveDraftCommit, StatusTone, TEXT_SCALES, TargetInput, UnresolvedJob, WorkspaceState,
+    LiveDraftCommit, ScribeProfile, StatusTone, TEXT_SCALES, TargetInput, UnresolvedJob, WorkspaceState,
     format_bytes, format_relative_time, validate_credential_ref,
 };
 use crate::icons::{Icon, icon};
@@ -236,13 +236,21 @@ impl PendingSendRequest {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ProfileCreation {
+enum ProfileSync {
     Saving,
+    Updating,
+    Deleting,
     LocalOnly,
 }
 
+impl ProfileSync {
+    fn in_flight(self) -> bool {
+        self != Self::LocalOnly
+    }
+}
+
 pub struct AnvilScribeApp {
-    profile_creations: HashMap<String, ProfileCreation>,
+    profile_sync: HashMap<String, ProfileSync>,
     focus_handle: FocusHandle,
     workspace: WorkspaceState,
     remote_client: Option<ScribeClient>,
@@ -584,7 +592,7 @@ impl AnvilScribeApp {
             draft_conn_mode: workspace.settings.connection_mode,
             auto_connect_on_launch,
             pending_server_url: None,
-            profile_creations: HashMap::new(),
+            profile_sync: HashMap::new(),
             workspace,
             remote_client: None,
             remote_session_gen: 0,
@@ -705,7 +713,7 @@ impl AnvilScribeApp {
         client: ScribeClient,
         server_url: String,
         targets: Vec<ModelTarget>,
-        profiles: Vec<crate::core::ScribeProfile>,
+        profiles: Vec<ScribeProfile>,
         cx: &mut Context<Self>,
     ) {
         self.remote_session_gen = self.remote_session_gen.wrapping_add(1);
@@ -1794,15 +1802,14 @@ impl AnvilScribeApp {
             .map(|client| (client, self.remote_session_gen))
     }
 
+    // A session change would invalidate the callbacks that retire local IDs,
+    // commit successful deletes, or tell the user a profile was not saved.
+    fn profile_write_in_flight(&self) -> bool {
+        self.profile_sync.values().any(|state| state.in_flight())
+    }
+
     fn connect_or_sync_remote(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.is_remote_connected()
-            && self.profile_creations.values().any(|state| *state == ProfileCreation::Saving)
-        {
-            self.workspace.last_error = Some("Wait for the profile to finish saving before syncing.".to_string());
-            cx.notify();
-            return;
-        }
-        if self.workspace.workspace_locked() {
+        if self.profile_write_in_flight() || self.workspace.workspace_locked() {
             return;
         }
         let session_gen = self.remote_session_gen.wrapping_add(1);
@@ -1916,7 +1923,7 @@ impl AnvilScribeApp {
                             unix_now_ms(),
                         );
                         this.pending_server_url = None;
-                        this.profile_creations.clear();
+                        this.profile_sync.clear();
                         this.persist_settings();
                         this.sync_active_memo_to_inputs(cx);
                     }
@@ -1936,6 +1943,9 @@ impl AnvilScribeApp {
     }
 
     fn disconnect_remote(&mut self, cx: &mut Context<Self>) {
+        if self.profile_write_in_flight() {
+            return;
+        }
         self.remote_session_gen = self.remote_session_gen.wrapping_add(1);
         self.recording_session_gen = self.recording_session_gen.wrapping_add(1);
         self.live_preview_in_flight = false;
@@ -2475,7 +2485,7 @@ impl AnvilScribeApp {
         target_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.is_remote_connected() && self.profile_creations.contains_key(profile_id) {
+        if self.workspace.is_remote_connected() && self.profile_sync.contains_key(profile_id) {
             return;
         }
         if self
@@ -2486,44 +2496,53 @@ impl AnvilScribeApp {
             self.persist_settings();
             if let Some((client, session_gen)) = self.active_remote_client() {
                 let pid = profile_id.to_string();
-                cx.spawn(async move |weak, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            client.set_profile_target(&pid, target_id.as_deref())
-                        })
-                        .await;
-                    if let Err(err) = res {
-                        let _ = weak.update(cx, |this, cx| {
-                            if this.remote_session_gen != session_gen {
-                                return;
-                            }
-                            this.workspace.last_error = Some(err.user_message().to_string());
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
+                self.profile_sync.insert(pid.clone(), ProfileSync::Updating);
+                self.finish_profile_update(pid, session_gen, move |id| {
+                    client.set_profile_target(id, target_id.as_deref())
+                }, cx);
             }
         }
         cx.notify();
     }
 
-    fn selectable_profiles(&self) -> Vec<crate::core::ScribeProfile> {
+    fn finish_profile_update(
+        &self,
+        id: String,
+        session_gen: u64,
+        update: impl FnOnce(&str) -> Result<(), ScribeError> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |weak, cx| {
+            let remote_id = id.clone();
+            let result = cx.background_executor().spawn(async move { update(&remote_id) }).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.remote_session_gen != session_gen {
+                    return;
+                }
+                this.profile_sync.remove(&id);
+                if let Err(err) = result {
+                    this.workspace.last_error = Some(err.user_message().to_string());
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn selectable_profiles(&self) -> Vec<ScribeProfile> {
         let mut profiles = self.workspace.all_profiles();
         if self.workspace.is_remote_connected() {
-            profiles.retain(|profile| !self.profile_creations.contains_key(&profile.id));
+            profiles.retain(|profile| matches!(self.profile_sync.get(&profile.id), None | Some(ProfileSync::Updating)));
         }
         profiles
     }
 
-    fn sync_created_profile(&mut self, profile: crate::core::ScribeProfile, cx: &mut Context<Self>) {
+    fn sync_created_profile(&mut self, profile: ScribeProfile, cx: &mut Context<Self>) {
         let local_id = profile.id.clone();
         self.selected_profile_detail_id = local_id.clone();
         let Some((client, session_gen)) = self.active_remote_client() else {
             return;
         };
-        self.profile_creations.insert(local_id.clone(), ProfileCreation::Saving);
+        self.profile_sync.insert(local_id.clone(), ProfileSync::Saving);
         cx.spawn(async move |weak, cx| {
             let result = cx.background_executor().spawn(async move {
                 client.create_profile(
@@ -2536,7 +2555,7 @@ impl AnvilScribeApp {
                 }
                 match result {
                     Ok(remote) => {
-                        this.profile_creations.remove(&local_id);
+                        this.profile_sync.remove(&local_id);
                         this.workspace.rekey_custom_profile(&local_id, remote.id.clone());
                         if this.selected_profile_detail_id == local_id {
                             this.selected_profile_detail_id = remote.id;
@@ -2544,7 +2563,7 @@ impl AnvilScribeApp {
                         this.persist_settings();
                     }
                     Err(err) => {
-                        this.profile_creations.insert(local_id, ProfileCreation::LocalOnly);
+                        this.profile_sync.insert(local_id, ProfileSync::LocalOnly);
                         this.workspace.last_error = Some(err.user_message().to_string());
                     }
                 }
@@ -2554,13 +2573,13 @@ impl AnvilScribeApp {
     }
 
     fn delete_profile_with_sync(&mut self, profile_id: &str, cx: &mut Context<Self>) {
-        let remote = match (self.active_remote_client(), self.profile_creations.get(profile_id)) {
-            (Some(_), Some(ProfileCreation::Saving)) => return,
-            (_, Some(ProfileCreation::LocalOnly)) => None,
+        let remote = match (self.active_remote_client(), self.profile_sync.get(profile_id)) {
+            (_, Some(state)) if state.in_flight() => return,
+            (_, Some(ProfileSync::LocalOnly)) => None,
             (remote, _) => remote,
         };
         let Some((client, session_gen)) = remote else {
-            self.profile_creations.remove(profile_id);
+            self.profile_sync.remove(profile_id);
             if self.workspace.delete_custom_profile(profile_id).is_ok() {
                 self.selected_profile_detail_id = "note".to_string();
                 self.persist_settings();
@@ -2570,6 +2589,8 @@ impl AnvilScribeApp {
         };
         let profile_id = profile_id.to_string();
         let remote_profile_id = profile_id.clone();
+        self.profile_sync.insert(profile_id.clone(), ProfileSync::Deleting);
+        cx.notify();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
@@ -2579,6 +2600,7 @@ impl AnvilScribeApp {
                 if this.remote_session_gen != session_gen {
                     return;
                 }
+                this.profile_sync.remove(&profile_id);
                 match res {
                     Ok(()) => {
                         if this.workspace.delete_custom_profile(&profile_id).is_ok() {
@@ -2925,30 +2947,11 @@ impl AnvilScribeApp {
                 self.editing_profile_id = None;
                 self.selected_profile_detail_id = edit_id.clone();
                 if let Some((client, session_gen)) = self.active_remote_client() {
-                    cx.spawn(async move |weak, cx| {
-                        let res = cx
-                            .background_executor()
-                            .spawn(async move {
-                                client.update_profile(
-                                    &edit_id,
-                                    &label,
-                                    &description,
-                                    &prompt,
-                                    default_target.as_deref(),
-                                )
-                            })
-                            .await;
-                        if let Err(err) = res {
-                            let _ = weak.update(cx, |this, cx| {
-                                if this.remote_session_gen != session_gen {
-                                    return;
-                                }
-                                this.workspace.last_error = Some(err.user_message().to_string());
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .detach();
+                    self.profile_sync.insert(edit_id.clone(), ProfileSync::Updating);
+                    self.finish_profile_update(edit_id, session_gen, move |id| {
+                        client.update_profile(id, &label, &description, &prompt, default_target.as_deref())
+                            .map(|_| ())
+                    }, cx);
                 }
             }
         }
@@ -5971,7 +5974,7 @@ impl AnvilScribeApp {
             .find_profile(&self.selected_profile_detail_id)
             .or_else(|| all.into_iter().next());
 
-        let render_sidebar_row = |profile: crate::core::ScribeProfile, cx: &mut Context<Self>| {
+        let render_sidebar_row = |profile: ScribeProfile, cx: &mut Context<Self>| {
             let pid = profile.id.clone();
             let is_selected = !show_form && self.selected_profile_detail_id == pid;
             let custom_model_tag = profile
@@ -6204,7 +6207,7 @@ impl AnvilScribeApp {
 
     fn render_profile_detail_panel(
         &self,
-        profile: &crate::core::ScribeProfile,
+        profile: &ScribeProfile,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme();
@@ -6213,7 +6216,7 @@ impl AnvilScribeApp {
         let dup_id = profile.id.clone();
         let edit_id = profile.id.clone();
         let del_id = profile.id.clone();
-        let creation = self.profile_creations.get(&del_id).copied().filter(|_| self.workspace.is_remote_connected());
+        let sync = self.profile_sync.get(&del_id).copied().filter(|_| self.workspace.is_remote_connected());
         let prompt_for_copy = profile.prompt.clone();
         let prompt_flash_key = format!("prof-prompt-{pid}");
         let prompt_flash_key_cb = prompt_flash_key.clone();
@@ -6276,7 +6279,7 @@ impl AnvilScribeApp {
                                 None,
                                 ButtonKind::Primary,
                                 true,
-                                creation.is_some(),
+                                sync.is_some(),
                                 move |this, _, _, cx| {
                                     this.workspace.select_profile(&use_id, unix_now_ms());
                                     this.active_tab = WorkspaceTab::Compose;
@@ -6309,18 +6312,18 @@ impl AnvilScribeApp {
                                     None,
                                     ButtonKind::Default,
                                     false,
-                                    creation.is_some(),
+                                    sync.is_some(),
                                     move |this, _, _, cx| this.begin_edit_profile(&edit_id, cx),
                                     cx,
                                 ))
                                 .child(self.icon_button(
                                     format!("btn-del-prof-{del_id}"),
                                     Icon::Trash,
-                                    if creation == Some(ProfileCreation::Saving) { "Saving profile" } else { "Delete profile" },
+                                    "Delete profile",
                                     None,
                                     ButtonKind::Danger,
                                     false,
-                                    creation == Some(ProfileCreation::Saving),
+                                    sync.is_some_and(ProfileSync::in_flight),
                                     move |this, _, _, cx| {
                                         this.delete_profile_with_sync(&del_id, cx);
                                     },
@@ -6336,10 +6339,11 @@ impl AnvilScribeApp {
                     .text_color(t.muted)
                     .child(profile.description.clone()),
             )
-            .child(if let Some(state) = creation {
+            .child(if let Some(state) = sync {
                 let message = match state {
-                    ProfileCreation::Saving => "Saving profile…",
-                    ProfileCreation::LocalOnly => "Save failed. Copy the prompt before syncing, or delete this local copy.",
+                    ProfileSync::Saving | ProfileSync::Updating => "Saving profile…",
+                    ProfileSync::Deleting => "Deleting profile…",
+                    ProfileSync::LocalOnly => "Save failed. Copy the prompt before syncing, or delete this local copy.",
                 };
                 div().text_color(t.warn).child(message).into_any_element()
             } else {
@@ -7012,7 +7016,7 @@ impl AnvilScribeApp {
                                 ButtonKind::Default
                             },
                             true,
-                            false,
+                            self.profile_write_in_flight(),
                             |this, _, _, cx| {
                                 this.disconnect_remote(cx);
                             },
@@ -7148,7 +7152,7 @@ impl AnvilScribeApp {
                                 None,
                                 ButtonKind::Primary,
                                 true,
-                                is_connecting || self.workspace.workspace_locked(),
+                                is_connecting || self.workspace.workspace_locked() || self.profile_write_in_flight(),
                                 |this, _, _, cx| {
                                     this.connect_or_sync_remote(cx);
                                 },
@@ -7163,7 +7167,7 @@ impl AnvilScribeApp {
                                 None,
                                 ButtonKind::Primary,
                                 true,
-                                is_connecting || self.workspace.workspace_locked(),
+                                is_connecting || self.workspace.workspace_locked() || self.profile_write_in_flight(),
                                 |this, _, _, cx| {
                                     this.connect_or_sync_remote(cx);
                                 },
@@ -7176,7 +7180,7 @@ impl AnvilScribeApp {
                                 None,
                                 ButtonKind::Default,
                                 true,
-                                false,
+                                self.profile_write_in_flight(),
                                 |this, _, _, cx| {
                                     this.disconnect_remote(cx);
                                 },

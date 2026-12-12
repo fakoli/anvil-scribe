@@ -904,8 +904,8 @@ impl ScribeClient {
             TargetsEnvelope::Wrapped { targets } => targets,
             TargetsEnvelope::List(targets) => targets,
         };
-        // Hydration falls back to the first target when a persisted selection
-        // is unavailable, so retain the catalog's declared preference.
+        // Use the declared default for initial setup. Explicit choices remain
+        // selected even when a later catalog omits them.
         targets.sort_by_key(|target| !target.default);
         Ok(targets)
     }
