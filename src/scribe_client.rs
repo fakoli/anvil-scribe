@@ -970,7 +970,7 @@ impl ScribeClient {
             default_target: Option<&'a str>,
         }
         let url = self.endpoint(&["v1", "memos", "profiles", id])?;
-        self.send_json::<ProfileEnvelope>(
+        let response = self.send_json::<ProfileEnvelope>(
             self.standard_client
                 .put(url)
                 .header(CONTENT_TYPE, "application/json")
@@ -981,8 +981,12 @@ impl ScribeClient {
                     default_target,
                 }),
             false,
-        )
-        .map(ProfileEnvelope::into_profile)
+        )?;
+        let saved = response.into_profile();
+        if saved.id != id || saved.builtin {
+            return Err(ScribeError::InvalidResponse);
+        }
+        Ok(saved)
     }
 
     /// `DELETE /v1/memos/profiles/{id}`
@@ -1791,6 +1795,30 @@ mod tests {
         assert_eq!(timeout_err, ScribeError::TimedOut);
         assert!(!timeout_err.user_message().contains("never-shown"));
 
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn profile_update_requires_the_requested_custom_profile() {
+        let (base_url, handle) = spawn_mock_server(2, |req, stream| {
+            let body = match req.target.as_str() {
+                "/v1/memos/profiles/first" => {
+                    r#"{"profile":{"id":"other","label":"Other","prompt":"Old"}}"#
+                }
+                "/v1/memos/profiles/second" => {
+                    r#"{"id":"second","label":"Reserved","prompt":"Old","builtin":true}"#
+                }
+                _ => panic!("unexpected profile"),
+            };
+            write_http_response(stream, "200 OK", body);
+        });
+        let client = ScribeClient::new(&base_url, None).expect("client");
+        for id in ["first", "second"] {
+            assert_eq!(
+                client.update_profile(id, "Edited", "", "New", None),
+                Err(ScribeError::InvalidResponse),
+            );
+        }
         handle.join().unwrap();
     }
 
