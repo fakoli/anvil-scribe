@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{
     DEFAULT_SCALE_INDEX, DEFAULT_TARGET_ID, ModelProvider, ModelTarget, TEXT_SCALES,
-    FREEFORM_PROFILE_ID, builtin_targets, is_builtin_profile_id, is_profile_preference_id, is_valid_slug,
-    validate_credential_ref,
+    FREEFORM_PROFILE_ID, MAX_CUSTOM_PROFILES, builtin_targets, is_builtin_profile_id,
+    is_profile_preference_id, is_valid_slug, validate_credential_ref,
 };
 use crate::scribe_client::validate_server_url;
 
@@ -38,7 +38,7 @@ const MAX_CUSTOM_TARGETS: usize = 64;
 
 /// Maximum remembered profile-to-target selections. These are device-local UI preferences,
 /// not memo content or model credentials.
-const MAX_REMEMBERED_PROFILE_TARGETS: usize = 64;
+const MAX_REMEMBERED_PROFILE_TARGETS: usize = MAX_CUSTOM_PROFILES + 8 + 1;
 
 /// Content-free error taxonomy for settings persistence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,13 +222,13 @@ impl PersistedSettings {
         let last_compose_target_ids = self
             .last_compose_target_ids
             .into_iter()
-            .take(MAX_REMEMBERED_PROFILE_TARGETS)
             .filter_map(|(profile_id, target_id)| {
                 let profile_id = profile_id.trim().to_string();
                 let target_id = target_id.trim().to_string();
                 (is_profile_preference_id(&profile_id) && is_valid_slug(&target_id))
                     .then_some((profile_id, target_id))
             })
+            .take(MAX_REMEMBERED_PROFILE_TARGETS)
             .collect();
 
         Self {
@@ -547,6 +547,43 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_preferences_keep_every_supported_profile_mapping() {
+        let mut last_compose_target_ids = BTreeMap::new();
+        for index in 0..MAX_CUSTOM_PROFILES {
+            last_compose_target_ids.insert(
+                format!("custom-{index:02}"),
+                format!("target-{index:02}"),
+            );
+        }
+        for profile in crate::core::builtin_profiles() {
+            last_compose_target_ids.insert(profile.id, "primary".to_string());
+        }
+        last_compose_target_ids.insert(FREEFORM_PROFILE_ID.to_string(), "voice".to_string());
+
+        let sanitized = PersistedSettings {
+            last_compose_target_ids,
+            ..PersistedSettings::default()
+        }
+        .sanitized();
+
+        assert_eq!(sanitized.last_compose_target_ids.len(), MAX_REMEMBERED_PROFILE_TARGETS);
+        assert_eq!(
+            sanitized
+                .last_compose_target_ids
+                .get("custom-63")
+                .map(String::as_str),
+            Some("target-63")
+        );
+        assert_eq!(
+            sanitized
+                .last_compose_target_ids
+                .get(FREEFORM_PROFILE_ID)
+                .map(String::as_str),
+            Some("voice")
+        );
     }
 
     #[test]

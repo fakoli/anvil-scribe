@@ -775,7 +775,7 @@ impl AnvilScribeApp {
             .map(PersistedCustomTarget::from)
             .collect();
 
-        PersistedSettings {
+        let mut snapshot = PersistedSettings {
             schema_version: settings_store::SETTINGS_SCHEMA_VERSION,
             server_url,
             server_auth_ref,
@@ -796,7 +796,15 @@ impl AnvilScribeApp {
                 .map(|(profile_id, target_id)| (profile_id.clone(), target_id.clone()))
                 .collect(),
             custom_targets,
+        };
+        // Even an unsuccessful connection can save the edited URL. Never pair
+        // that URL with model choices from the previously connected server.
+        if self.workspace.server_changed(&snapshot.server_url) {
+            snapshot.default_target_id = crate::core::DEFAULT_TARGET_ID.to_string();
+            snapshot.builtin_default_targets.clear();
+            snapshot.last_compose_target_ids.clear();
         }
+        snapshot
     }
 
     fn persist_settings(&self, cx: &App) {
@@ -1808,8 +1816,8 @@ impl AnvilScribeApp {
         };
 
         let normalized_url = validated_url.as_str().to_string();
-        self.persist_settings(cx);
         self.workspace.set_connection_connecting(normalized_url.clone());
+        self.persist_settings(cx);
         self.draft_conn_mode = ConnectionMode::Scribe;
         cx.notify();
 
@@ -2481,6 +2489,7 @@ impl AnvilScribeApp {
     fn delete_profile_with_sync(&mut self, profile_id: &str, cx: &mut Context<Self>) {
         if self.workspace.delete_custom_profile(profile_id).is_ok() {
             self.selected_profile_detail_id = "note".to_string();
+            self.persist_settings(cx);
             if let Some((client, session_gen)) = self.active_remote_client() {
                 let pid = profile_id.to_string();
                 cx.spawn(async move |weak, cx| {
@@ -2845,6 +2854,7 @@ impl AnvilScribeApp {
                                     if this.selected_profile_detail_id == local_id {
                                         this.selected_profile_detail_id = remote_prof.id;
                                     }
+                                    this.persist_settings(cx);
                                 }
                                 Err(err) => {
                                     this.workspace.last_error =
@@ -6282,6 +6292,7 @@ impl AnvilScribeApp {
                                                                 this.selected_profile_detail_id =
                                                                     remote_prof.id;
                                                             }
+                                                            this.persist_settings(cx);
                                                         }
                                                         Err(err) => {
                                                             this.workspace.last_error = Some(

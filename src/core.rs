@@ -327,9 +327,9 @@ pub fn builtin_profiles() -> Vec<ScribeProfile> {
             id: "tasks".into(),
             label: "Task list".into(),
             description: "Action items as a checklist.".into(),
-            prompt: r#"Maintain a checklist of requests. Ignore explanations, background, completion status and comments. Return only checklist lines, starting immediately with "- [ ] ". No heading or remarks. Use this format:
+            prompt: r#"Maintain a checklist of requests. Ignore explanations, background, completion status and comments. Never turn a statement about existing plans into a new task. Return only checklist lines, starting immediately with a checkbox. No heading or remarks. For new tasks use this format:
 - [ ] Action | Deadline
-Write concise actions in sentence case. Keep names and essential qualifiers. Put the entire date and time after the bar. Never repeat a deadline in the action. Example: "Book a room for Monday morning" becomes "- [ ] Book a room | Monday morning". Correct only the requested items. Copy every other line exactly and in order. If nothing changed, copy the list verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field."#.to_string(),
+Without a deadline use "- [ ] Action". Write concise actions in sentence case. Preserve facts, names, numbers and essential qualifiers exactly. Do not invent details. Move all scheduling words to the deadline field. Remove dates and times from the action. Example: "Book a room for Monday morning" becomes "- [ ] Book a room | Monday morning". Correct only the requested items. Copy every other line exactly and in order. Keep existing checkboxes as they are, even if already checked. If nothing changed, copy the list verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field."#.to_string(),
             builtin: true,
             default_target: None,
         },
@@ -966,9 +966,25 @@ impl WorkspaceState {
         }
     }
 
+    pub fn server_changed(&self, server_url: &str) -> bool {
+        self.connection_status
+            .connected_url()
+            .or_else(|| (!self.settings.server_url.is_empty()).then_some(self.settings.server_url.as_str()))
+            .is_some_and(|previous| previous.trim_end_matches('/') != server_url.trim_end_matches('/'))
+    }
+
     pub fn set_connection_connecting(&mut self, server_url: String) {
+        // Retain the last successful binding until sync can retire the old session.
         self.connection_status = RemoteConnectionStatus::Connecting { server_url };
         self.last_error = None;
+    }
+
+    fn clear_remote_target_preferences(&mut self) {
+        self.last_compose_target_ids.clear();
+        self.builtin_default_targets.clear();
+        self.settings.default_target_id = DEFAULT_TARGET_ID.to_string();
+        let active_profile_id = self.active_memo().selected_profile_id.clone();
+        self.compose_target_id = self.preferred_target_id_for_profile(&active_profile_id);
     }
 
     pub fn set_connection_error(&mut self, message: String) {
@@ -1006,20 +1022,7 @@ impl WorkspaceState {
         memos: Vec<MemoRecord>,
         now: u64,
     ) {
-        let prev_url = self
-            .connection_status
-            .connected_url()
-            .map(str::to_string)
-            .or_else(|| {
-                if self.settings.server_url.is_empty() {
-                    None
-                } else {
-                    Some(self.settings.server_url.clone())
-                }
-            });
-        let switched_server = prev_url
-            .as_deref()
-            .is_some_and(|previous_url| previous_url != server_url.as_str());
+        let switched_server = self.server_changed(&server_url);
         if switched_server {
             self.remote_send_confirmed_url = None;
             self.unresolved_jobs.clear();
@@ -1027,8 +1030,7 @@ impl WorkspaceState {
             self.audio_upload_in_flight = false;
             // Target identifiers are meaningful only to the server that supplied them.
             // Do not carry an implicit old-server choice into a different catalog.
-            self.last_compose_target_ids.clear();
-            self.settings.default_target_id = DEFAULT_TARGET_ID.to_string();
+            self.clear_remote_target_preferences();
         }
         self.settings.connection_mode = ConnectionMode::Scribe;
         self.settings.server_url = server_url.clone();
@@ -2713,7 +2715,8 @@ mod tests {
             .expect("task list profile");
         assert!(task_list.prompt.starts_with("Maintain a checklist of requests."));
         assert!(task_list.prompt.contains("\n- [ ] Action | Deadline\n"));
-        assert!(task_list.prompt.contains("starting immediately with \"- [ ] \""));
+        assert!(task_list.prompt.contains("Do not invent details."));
+        assert!(task_list.prompt.contains("Keep existing checkboxes as they are"));
         assert!(task_list.prompt.ends_with("Capitalize the first word in each field."));
     }
 
@@ -3096,6 +3099,34 @@ mod tests {
         assert!(!ws.last_compose_target_ids.contains_key("tasks"));
         assert_eq!(ws.settings.default_target_id, "second-target");
         assert_ne!(ws.compose_target_id, "first-target");
+    }
+
+    #[test]
+    fn reconnect_keeps_the_previous_binding_until_sync_can_retire_the_session() {
+        let mut ws = WorkspaceState::new(100);
+        ws.settings.server_url = "https://first.example.test".to_string();
+        ws.settings.default_target_id = "first-target".to_string();
+        ws.select_profile("tasks", 101);
+        ws.last_compose_target_ids
+            .insert("tasks".to_string(), "first-target".to_string());
+        ws.compose_target_id = "first-target".to_string();
+
+        ws.remote_send_confirmed_url = Some(ws.settings.server_url.clone());
+        let next_url = "https://second.example.test";
+        ws.set_connection_connecting(next_url.to_string());
+        assert!(ws.server_changed(next_url));
+        ws.set_connection_error("Unavailable".to_string());
+        assert!(ws.server_changed(next_url));
+        assert!(!ws.server_changed("https://first.example.test/"));
+        ws.set_connection_connecting(next_url.to_string());
+        ws.apply_remote_sync(next_url.to_string(), vec![], vec![], vec![], 102);
+
+        assert_eq!(ws.settings.server_url, "https://second.example.test");
+        assert!(ws.remote_send_confirmed_url.is_none());
+        assert!(!ws.server_changed(next_url));
+        assert_eq!(ws.settings.default_target_id, DEFAULT_TARGET_ID);
+        assert!(ws.last_compose_target_ids.is_empty());
+        assert_eq!(ws.compose_target_id, DEFAULT_TARGET_ID);
     }
 
     #[test]
@@ -3591,10 +3622,22 @@ mod tests {
             })
             .unwrap();
         ws.select_profile(&created.id, 107);
+        ws.select_compose_target("primary");
         ws.rekey_custom_profile(&created.id, "srv-prof-42".into());
         assert!(ws.find_profile(&created.id).is_none());
         assert!(ws.find_profile("srv-prof-42").is_some());
         assert_eq!(ws.active_memo().selected_profile_id, "srv-prof-42");
+        assert_eq!(ws.last_compose_profile_id, "srv-prof-42");
+        assert_eq!(
+            ws.last_compose_target_ids
+                .get("srv-prof-42")
+                .map(String::as_str),
+            Some("primary")
+        );
+
+        ws.delete_custom_profile("srv-prof-42").unwrap();
+        assert_eq!(ws.last_compose_profile_id, FREEFORM_PROFILE_ID);
+        assert!(!ws.last_compose_target_ids.contains_key("srv-prof-42"));
     }
 
     #[test]
