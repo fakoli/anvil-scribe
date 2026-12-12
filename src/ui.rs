@@ -358,6 +358,11 @@ impl AnvilScribeApp {
             workspace.builtin_default_targets.insert(prof_id, target_id);
         }
         workspace.restore_default_target(&persisted.default_target_id);
+        workspace.restore_compose_selection(
+            &persisted.last_compose_profile_id,
+            persisted.last_compose_target_ids.into_iter().collect(),
+            unix_now_ms(),
+        );
 
         let transcript_input = cx.new(|cx| {
             TextInput::new(
@@ -783,6 +788,13 @@ impl AnvilScribeApp {
             ruled_paper: self.ruled_paper,
             default_target_id: self.workspace.settings.default_target_id.clone(),
             builtin_default_targets,
+            last_compose_profile_id: self.workspace.last_compose_profile_id.clone(),
+            last_compose_target_ids: self
+                .workspace
+                .last_compose_target_ids
+                .iter()
+                .map(|(profile_id, target_id)| (profile_id.clone(), target_id.clone()))
+                .collect(),
             custom_targets,
         }
     }
@@ -914,12 +926,20 @@ impl AnvilScribeApp {
     }
 
     fn begin_remote_live_mic(&mut self, cx: &mut Context<Self>) {
-        let Some((client, remote_gen)) = self.active_remote_client() else {
-            return;
-        };
         if self.workspace.workspace_locked() {
             return;
         }
+        if self.workspace.selected_compose_target().is_none() {
+            self.workspace.status_notice = Some((
+                StatusTone::Warning,
+                RewriteBlocker::TargetUnavailable.message().to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        let Some((client, remote_gen)) = self.active_remote_client() else {
+            return;
+        };
         let active_memo = self.workspace.active_memo();
         if active_memo.selected_profile_id == FREEFORM_PROFILE_ID
             && active_memo.steering.trim().is_empty()
@@ -1316,7 +1336,15 @@ impl AnvilScribeApp {
                                 let profile_label = this.workspace.find_profile(&selected_profile_id)
                                     .map(|profile| profile.label)
                                     .unwrap_or_else(|| "Live draft".to_string());
-                                let target = this.workspace.compose_target();
+                                let target = this.workspace.find_target(&selected_target_id);
+                                let (target_label, target_model) = target
+                                    .map(|target| (target.label, target.model))
+                                    .unwrap_or_else(|| {
+                                        (
+                                            format!("Unavailable ({selected_target_id})"),
+                                            "unavailable".to_string(),
+                                        )
+                                    });
                                 let completed_memo = this.workspace.memos.iter()
                                     .find(|memo| memo.id == remote_id)
                                     .expect("completed memo was just upserted");
@@ -1329,8 +1357,8 @@ impl AnvilScribeApp {
                                         &selected_profile_id,
                                         &profile_label,
                                         &selected_target_id,
-                                        &target.label,
-                                        &target.model,
+                                        &target_label,
+                                        &target_model,
                                         source_revision,
                                         steering_revision,
                                         true,
@@ -2504,7 +2532,7 @@ impl AnvilScribeApp {
     fn trigger_rewrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let memo_id = self.workspace.active_memo_id.clone();
         let profile_id = self.workspace.active_memo().selected_profile_id.clone();
-        let target_id = self.workspace.compose_target().id;
+        let target_id = self.workspace.compose_target_id.clone();
         let steering = self.workspace.active_memo().steering.clone();
         self.request_rewrite_for_memo(
             memo_id, profile_id, target_id, steering, false, window, cx,
@@ -3571,8 +3599,11 @@ impl AnvilScribeApp {
             .unwrap_or_else(|| "Freeform".to_string());
         let profile_desc = active_profile.as_ref().map(|p| p.description.clone());
 
-        let compose_target = self.workspace.compose_target();
-        let model_label = format!("{} ({})", compose_target.label, compose_target.model);
+        let model_label = self
+            .workspace
+            .selected_compose_target()
+            .map(|target| format!("{} ({})", target.label, target.model))
+            .unwrap_or_else(|| format!("Unavailable ({})", self.workspace.compose_target_id));
 
         let show_status_line = self.workspace.pending_rewrite.is_some()
             || self.workspace.status_notice.is_some()
@@ -3581,6 +3612,7 @@ impl AnvilScribeApp {
                 Some(
                     RewriteBlocker::TranscriptTooLarge
                         | RewriteBlocker::SteeringTooLarge
+                        | RewriteBlocker::TargetUnavailable
                         | RewriteBlocker::MemoNotFound
                 )
             );
@@ -4256,6 +4288,7 @@ impl AnvilScribeApp {
                                 this.workspace
                                     .select_profile(FREEFORM_PROFILE_ID, unix_now_ms());
                                 this.open_menu = OpenMenu::None;
+                                this.persist_settings(cx);
                                 cx.notify();
                             },
                             cx,
@@ -4272,6 +4305,7 @@ impl AnvilScribeApp {
                                 move |this, cx| {
                                     this.workspace.select_profile(&id, unix_now_ms());
                                     this.open_menu = OpenMenu::None;
+                                    this.persist_settings(cx);
                                     cx.notify();
                                 },
                                 cx,
@@ -4290,6 +4324,7 @@ impl AnvilScribeApp {
                                     move |this, cx| {
                                         this.workspace.select_profile(&id, unix_now_ms());
                                         this.open_menu = OpenMenu::None;
+                                        this.persist_settings(cx);
                                         cx.notify();
                                     },
                                     cx,
@@ -4315,7 +4350,7 @@ impl AnvilScribeApp {
     ) -> impl IntoElement {
         let t = self.theme();
         let is_open = self.open_menu == OpenMenu::ComposeModel;
-        let selected_id = self.workspace.compose_target().id;
+        let selected_id = self.workspace.compose_target_id.clone();
         let all = self.workspace.all_targets();
         let builtins: Vec<_> = all.iter().filter(|m| m.builtin).cloned().collect();
         let customs: Vec<_> = all.iter().filter(|m| !m.builtin).cloned().collect();
@@ -4405,6 +4440,7 @@ impl AnvilScribeApp {
                                 move |this, cx| {
                                     this.workspace.select_compose_target(&id);
                                     this.open_menu = OpenMenu::None;
+                                    this.persist_settings(cx);
                                     cx.notify();
                                 },
                                 cx,
@@ -4424,6 +4460,7 @@ impl AnvilScribeApp {
                                     move |this, cx| {
                                         this.workspace.select_compose_target(&id);
                                         this.open_menu = OpenMenu::None;
+                                        this.persist_settings(cx);
                                         cx.notify();
                                     },
                                     cx,
@@ -6193,6 +6230,7 @@ impl AnvilScribeApp {
                                 move |this, _, _, cx| {
                                     this.workspace.select_profile(&use_id, unix_now_ms());
                                     this.active_tab = WorkspaceTab::Compose;
+                                    this.persist_settings(cx);
                                     cx.notify();
                                 },
                                 cx,

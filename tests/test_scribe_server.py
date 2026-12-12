@@ -253,6 +253,8 @@ class ScribeServerTests(unittest.TestCase):
                 self.assertEqual(service.wav_to_wav(audio), wav)
                 return "Move the call to Friday."
             def rewrite(prompt, model, text):
+                self.assertTrue(prompt.startswith(service._TASK_LIST_PROMPT))
+                self.assertNotIn("Additional user steering", prompt)
                 self.assertIn("Tuesday", text)
                 self.assertIn("Friday", text)
                 return "- [ ] Call Friday", model
@@ -277,6 +279,7 @@ class ScribeServerTests(unittest.TestCase):
             self.assertEqual(preview["draft"], "- [ ] Call Friday")
             self.assertEqual(preview["clientRevision"], 2)
             self.assertFalse(list(config.data_dir.glob("*.wav")))
+
             content_type, body = _multipart({"audio": ("recording.wav", wav), "origin": b"desktop_mic"})
             status, _, memo = _request(port, "POST", "/v1/memos",
                                        headers={**headers, "Content-Type": content_type}, body=body)
@@ -325,6 +328,14 @@ class ScribeServerTests(unittest.TestCase):
             self.assertNotIn("Only tasks.", catalog)
             self.assertEqual(_request(port, "DELETE", path, headers=headers)[0], 204)
             self.assertFalse(list(config.data_dir.glob("*.wav")))
+
+    def test_task_list_profile_exposes_the_shared_checklist_prompt(self):
+        task_list = next(profile for profile in service._builtin_profiles()
+                         if profile["id"] == "tasks")
+        self.assertEqual(task_list["label"], "Task list")
+        self.assertEqual(task_list["prompt"], service._TASK_LIST_PROMPT)
+        self.assertIn("Use only explicitly requested actions", task_list["prompt"])
+        self.assertIn("Copy every other line exactly and in order", task_list["prompt"])
 
     def test_end_to_end_scribe_to_router_to_openai_upstreams_and_edge_cases(self):
         seen_upstream = []

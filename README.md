@@ -72,7 +72,9 @@ Pass `--skip-build` to reuse an existing release binary or `--install` to copy t
 
 Serve the `memomind/` directory over HTTPS or loopback and open `index.html?studio=1` in desktop Chrome. For a local preview, run `python3 -m http.server 8080 --bind 127.0.0.1 --directory memomind` and open [Browser Studio](http://127.0.0.1:8080/index.html?studio=1). In Settings, connect to a Scribe v3 server that permits this origin and authenticates the device. Studio does not store API keys. A private deployment can serve a same-origin `config.json` containing only `endpoint` and the initial `profile` ID. Keep deployment settings outside the repository.
 
-Choose a profile and model, then edit Instructions to use a custom prompt. Click the microphone in Source to begin. The circular arrow beside Microphone requests permission to list inputs. Live previews send audio to Scribe as you speak. The stop square saves the recording, transcript and last draft. Cancel releases the microphone without saving a memo. Recording ends automatically after five minutes. You can also import a WAV or Ogg file or type a note and choose Rewrite. Use History to reopen a memo.
+Choose a profile and model. Both desktop and browser remember your last profile and a separate model choice for each profile on that device. New memo keeps those choices. **Task list** turns requests into checklist lines and applies spoken corrections to earlier items. Edit Instructions to try a custom prompt. In Browser Studio, choose **Expand** for a larger editor or **Reset to profile** to recover the original instructions. Browser preferences do not save your prompt edits.
+
+Click the microphone in Source to begin. The circular arrow beside Microphone requests permission to list inputs. Live previews send audio to Scribe as you speak. The stop square saves the recording, transcript and last draft. Cancel releases the microphone without saving a memo. Recording ends automatically after five minutes. You can also import a WAV or Ogg file or type a note and choose Rewrite. Use History to reopen a memo.
 
 ### Backend, Real-Time Router & MemoMind Plugin Tests
 

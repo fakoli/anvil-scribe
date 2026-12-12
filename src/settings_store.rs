@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{
     DEFAULT_SCALE_INDEX, DEFAULT_TARGET_ID, ModelProvider, ModelTarget, TEXT_SCALES,
-    builtin_targets, is_builtin_profile_id, validate_credential_ref,
+    FREEFORM_PROFILE_ID, builtin_targets, is_builtin_profile_id, is_profile_preference_id, is_valid_slug,
+    validate_credential_ref,
 };
 use crate::scribe_client::validate_server_url;
 
@@ -34,6 +35,10 @@ pub const MAX_SETTINGS_BYTES: usize = 128 * 1024;
 
 /// Maximum number of persisted custom model targets.
 const MAX_CUSTOM_TARGETS: usize = 64;
+
+/// Maximum remembered profile-to-target selections. These are device-local UI preferences,
+/// not memo content or model credentials.
+const MAX_REMEMBERED_PROFILE_TARGETS: usize = 64;
 
 /// Content-free error taxonomy for settings persistence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +120,8 @@ pub struct PersistedSettings {
     pub ruled_paper: bool,
     pub default_target_id: String,
     pub builtin_default_targets: BTreeMap<String, String>,
+    pub last_compose_profile_id: String,
+    pub last_compose_target_ids: BTreeMap<String, String>,
     pub custom_targets: Vec<PersistedCustomTarget>,
 }
 
@@ -130,6 +137,8 @@ impl Default for PersistedSettings {
             ruled_paper: true,
             default_target_id: DEFAULT_TARGET_ID.to_string(),
             builtin_default_targets: BTreeMap::new(),
+            last_compose_profile_id: FREEFORM_PROFILE_ID.to_string(),
+            last_compose_target_ids: BTreeMap::new(),
             custom_targets: Vec::new(),
         }
     }
@@ -202,6 +211,26 @@ impl PersistedSettings {
             }
         };
 
+        let last_compose_profile_id = {
+            let trimmed = self.last_compose_profile_id.trim();
+            if is_profile_preference_id(trimmed) {
+                trimmed.to_string()
+            } else {
+                FREEFORM_PROFILE_ID.to_string()
+            }
+        };
+        let last_compose_target_ids = self
+            .last_compose_target_ids
+            .into_iter()
+            .take(MAX_REMEMBERED_PROFILE_TARGETS)
+            .filter_map(|(profile_id, target_id)| {
+                let profile_id = profile_id.trim().to_string();
+                let target_id = target_id.trim().to_string();
+                (is_profile_preference_id(&profile_id) && is_valid_slug(&target_id))
+                    .then_some((profile_id, target_id))
+            })
+            .collect();
+
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
             server_url,
@@ -212,6 +241,8 @@ impl PersistedSettings {
             ruled_paper: self.ruled_paper,
             default_target_id,
             builtin_default_targets,
+            last_compose_profile_id,
+            last_compose_target_ids,
             custom_targets,
         }
     }
@@ -410,6 +441,8 @@ mod tests {
 
         let mut builtin_map = BTreeMap::new();
         builtin_map.insert("email".to_string(), "primary".to_string());
+        let mut remembered_targets = BTreeMap::new();
+        remembered_targets.insert("tasks".to_string(), "secondary".to_string());
         let input = PersistedSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             server_url: "https://scribe.example.test/".to_string(),
@@ -420,6 +453,8 @@ mod tests {
             ruled_paper: false,
             default_target_id: "primary".to_string(),
             builtin_default_targets: builtin_map,
+            last_compose_profile_id: "tasks".to_string(),
+            last_compose_target_ids: remembered_targets,
             custom_targets: vec![PersistedCustomTarget {
                 id: "custom-ext".to_string(),
                 label: "External Writer".to_string(),
@@ -441,6 +476,11 @@ mod tests {
         assert_eq!(loaded.scale_index, 3);
         assert!(!loaded.ruled_paper);
         assert_eq!(loaded.default_target_id, "primary");
+        assert_eq!(loaded.last_compose_profile_id, "tasks");
+        assert_eq!(
+            loaded.last_compose_target_ids.get("tasks").map(String::as_str),
+            Some("secondary")
+        );
         assert_eq!(
             loaded.builtin_default_targets.get("email").map(String::as_str),
             Some("primary")
@@ -465,6 +505,46 @@ mod tests {
         let corrupt = dir.join("settings.json");
         fs::write(&corrupt, b"{not valid json!!!").expect("write corrupt");
         assert_eq!(load_from_path(&corrupt), PersistedSettings::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_preferences_are_backward_compatible_and_accept_slug_hyphens() {
+        let dir = unique_test_dir("selection-preferences");
+        let old_path = dir.join("old.json");
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(
+            &old_path,
+            br#"{"schema_version":1,"theme_mode":"light","default_target_id":"primary"}"#,
+        )
+        .expect("write old settings");
+        let old = load_from_path(&old_path);
+        assert_eq!(old.last_compose_profile_id, FREEFORM_PROFILE_ID);
+        assert!(old.last_compose_target_ids.is_empty());
+
+        let current_path = dir.join("current.json");
+        fs::write(
+            &current_path,
+            br#"{
+                "last_compose_profile_id":"technical-doc",
+                "last_compose_target_ids":{
+                    "technical-doc":"remote-target-1",
+                    "custom-0123456789abcdef0123456789abcdef":"other"
+                }
+            }"#,
+        )
+        .expect("write current settings");
+        let current = load_from_path(&current_path);
+        assert_eq!(current.last_compose_profile_id, "technical-doc");
+        assert_eq!(current.last_compose_target_ids.len(), 2);
+        assert_eq!(
+            current
+                .last_compose_target_ids
+                .get("technical-doc")
+                .map(String::as_str),
+            Some("remote-target-1")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

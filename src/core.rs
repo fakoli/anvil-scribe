@@ -327,10 +327,9 @@ pub fn builtin_profiles() -> Vec<ScribeProfile> {
             id: "tasks".into(),
             label: "Task list".into(),
             description: "Action items as a checklist.".into(),
-            prompt: format!(
-                "Extract every concrete task from the transcript as a Markdown checklist. Start every line with \
-                 \u{201c}- [ ] \u{201d} followed by the task, imperative and concise. {SHARED_RULES}"
-            ),
+            prompt: r#"Maintain a checklist of requests. Ignore explanations, background, completion status and comments. Return only checklist lines, starting immediately with "- [ ] ". No heading or remarks. Use this format:
+- [ ] Action | Deadline
+Write concise actions in sentence case. Keep names and essential qualifiers. Put the entire date and time after the bar. Never repeat a deadline in the action. Example: "Book a room for Monday morning" becomes "- [ ] Book a room | Monday morning". Correct only the requested items. Copy every other line exactly and in order. If nothing changed, copy the list verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field."#.to_string(),
             builtin: true,
             default_target: None,
         },
@@ -416,6 +415,13 @@ pub fn is_valid_slug(slug: &str) -> bool {
     bytes[1..]
         .iter()
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The standalone service also assigns custom profiles a 32-digit hex suffix.
+pub fn is_profile_preference_id(id: &str) -> bool {
+    is_valid_slug(id) || id.strip_prefix("custom-").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 /// Turns a display label into a valid Scribe profile slug, or `"custom-profile"`.
@@ -677,6 +683,7 @@ pub enum RewriteBlocker {
     EmptyTranscript,
     TranscriptTooLarge,
     SteeringTooLarge,
+    TargetUnavailable,
     MemoNotFound,
 }
 
@@ -696,6 +703,9 @@ impl RewriteBlocker {
             Self::SteeringTooLarge => {
                 "Steering is over this route\u{2019}s size limit. Shorten it to rewrite."
             }
+            Self::TargetUnavailable => {
+                "The selected model is unavailable. Choose a model before rewriting."
+            }
             Self::MemoNotFound => "Memo not found.",
         }
     }
@@ -706,6 +716,7 @@ impl RewriteBlocker {
             Self::UnresolvedOutcome
                 | Self::TranscriptTooLarge
                 | Self::SteeringTooLarge
+                | Self::TargetUnavailable
                 | Self::MemoNotFound
         )
     }
@@ -851,6 +862,13 @@ pub struct WorkspaceState {
     pub unresolved_jobs: HashMap<String, UnresolvedJob>,
     /// Active model target selected in Compose (tracks profile default; overridable per run).
     pub compose_target_id: String,
+    /// Last profile deliberately selected for a new Compose memo on this device.
+    pub last_compose_profile_id: String,
+    /// Last deliberately selected model target for each Compose profile on this device.
+    ///
+    /// IDs are retained even while a remote catalog is unavailable, so reconnecting cannot
+    /// silently replace a deliberate choice with the first published target.
+    pub last_compose_target_ids: HashMap<String, String>,
     pub search_query: String,
     pub last_error: Option<String>,
     pub pending_rewrite: Option<PendingRewrite>,
@@ -879,6 +897,8 @@ impl WorkspaceState {
             remote_send_confirmed_url: None,
             unresolved_jobs: HashMap::new(),
             compose_target_id,
+            last_compose_profile_id: FREEFORM_PROFILE_ID.to_string(),
+            last_compose_target_ids: HashMap::new(),
             search_query: String::new(),
             last_error: None,
             pending_rewrite: None,
@@ -974,7 +994,7 @@ impl WorkspaceState {
         self.unresolved_jobs.clear();
         self.last_error = None;
         let active_prof = self.active_memo().selected_profile_id.clone();
-        self.compose_target_id = self.effective_target_for_profile(&active_prof).id;
+        self.compose_target_id = self.preferred_target_id_for_profile(&active_prof);
     }
 
     /// Hydrates targets, profiles, and memos fetched from a connected Anvil Scribe v3 server.
@@ -997,12 +1017,18 @@ impl WorkspaceState {
                     Some(self.settings.server_url.clone())
                 }
             });
-        let switched_server = prev_url.as_deref() != Some(server_url.as_str());
+        let switched_server = prev_url
+            .as_deref()
+            .is_some_and(|previous_url| previous_url != server_url.as_str());
         if switched_server {
             self.remote_send_confirmed_url = None;
             self.unresolved_jobs.clear();
             self.pending_rewrite = None;
             self.audio_upload_in_flight = false;
+            // Target identifiers are meaningful only to the server that supplied them.
+            // Do not carry an implicit old-server choice into a different catalog.
+            self.last_compose_target_ids.clear();
+            self.settings.default_target_id = DEFAULT_TARGET_ID.to_string();
         }
         self.settings.connection_mode = ConnectionMode::Scribe;
         self.settings.server_url = server_url.clone();
@@ -1011,9 +1037,14 @@ impl WorkspaceState {
 
         if !targets.is_empty() {
             self.remote_targets = targets;
-            if self.find_target(&self.settings.default_target_id).is_none() {
-                if let Some(first) = self.remote_targets.first() {
-                    self.settings.default_target_id = first.id.clone();
+            // A fresh device has the neutral built-in default. If this server exposes only
+            // declared remote targets, adopt its first declared target once; never replace
+            // an explicitly saved target that is merely unavailable right now.
+            if self.settings.default_target_id == DEFAULT_TARGET_ID
+                && self.find_target(DEFAULT_TARGET_ID).is_none()
+            {
+                if let Some(target) = self.remote_targets.first() {
+                    self.settings.default_target_id = target.id.clone();
                 }
             }
         }
@@ -1037,14 +1068,21 @@ impl WorkspaceState {
             self.custom_profiles = next_custom;
         }
 
-        // Preserve any local unsynced non-blank memos alongside hydrated server memos.
+        // Sync must not replace an empty Compose draft with the newest item in History.
+        let active = self.active_memo();
+        let active_remote = active.remote_id.clone();
+        let active_profile = active.selected_profile_id.clone();
         let mut merged: Vec<MemoRecord> = self
             .memos
             .iter()
-            .filter(|m| m.remote_id.is_none() && !m.is_blank())
+            .filter(|m| m.remote_id.is_none() && (m.id == self.active_memo_id || !m.is_blank()))
             .cloned()
             .collect();
         for mut rm in memos {
+            if !switched_server && active_remote.is_some() && rm.remote_id == active_remote {
+                rm.selected_profile_id = active_profile.clone();
+                self.active_memo_id = rm.id.clone();
+            }
             // Enforce fail-closed Glasses provenance regardless of server fields.
             if rm.origin == MemoOrigin::Glasses
                 || rm.training_policy == TrainingPolicy::ExcludedDeviceTerms
@@ -1064,8 +1102,12 @@ impl WorkspaceState {
         if !self.memos.iter().any(|m| m.id == self.active_memo_id) {
             self.active_memo_id = self.memos[0].id.clone();
         }
-        let active_prof = self.active_memo().selected_profile_id.clone();
-        self.compose_target_id = self.effective_target_for_profile(&active_prof).id;
+        if self.active_memo().is_blank() {
+            self.apply_last_compose_selection(now);
+        } else {
+            let active_prof = self.active_memo().selected_profile_id.clone();
+            self.compose_target_id = self.preferred_target_id_for_profile(&active_prof);
+        }
     }
 
     pub fn apply_remote_memo_sync(
@@ -1175,6 +1217,12 @@ impl WorkspaceState {
         } else {
             return;
         }
+        if self.last_compose_profile_id == local_id {
+            self.last_compose_profile_id = trimmed.to_string();
+        }
+        if let Some(target_id) = self.last_compose_target_ids.remove(local_id) {
+            self.last_compose_target_ids.insert(trimmed.to_string(), target_id);
+        }
         for memo in &mut self.memos {
             if memo.selected_profile_id == local_id {
                 memo.selected_profile_id = trimmed.to_string();
@@ -1193,10 +1241,11 @@ impl WorkspaceState {
         self.all_targets().into_iter().find(|t| t.id == target_id)
     }
 
-    /// App-level default model configured in Settings, falling back to `llm.voice`.
+    /// App-level default model configured in Settings, falling back to an available target.
     pub fn default_target(&self) -> ModelTarget {
         self.find_target(&self.settings.default_target_id)
             .or_else(|| self.find_target(DEFAULT_TARGET_ID))
+            .or_else(|| self.all_targets().into_iter().next())
             .unwrap_or_else(|| builtin_targets().into_iter().next().expect("builtin targets exist"))
     }
 
@@ -1213,10 +1262,52 @@ impl WorkspaceState {
         self.default_target()
     }
 
-    /// Currently active model target in Compose (reflecting profile default or per-run override).
-    pub fn compose_target(&self) -> ModelTarget {
+    fn configured_target_id_for_profile(&self, profile_id: &str) -> String {
+        self.find_profile(profile_id)
+            .and_then(|profile| profile.default_target)
+            .unwrap_or_else(|| self.settings.default_target_id.clone())
+    }
+
+    fn preferred_target_id_for_profile(&self, profile_id: &str) -> String {
+        self.last_compose_target_ids
+            .get(profile_id)
+            .cloned()
+            .unwrap_or_else(|| self.configured_target_id_for_profile(profile_id))
+    }
+
+    fn remembered_profile_is_available(&self) -> bool {
+        self.last_compose_profile_id == FREEFORM_PROFILE_ID
+            || self.find_profile(&self.last_compose_profile_id).is_some()
+    }
+
+    fn apply_last_compose_selection(&mut self, now: u64) {
+        let profile_id = if self.remembered_profile_is_available() {
+            self.last_compose_profile_id.clone()
+        } else {
+            FREEFORM_PROFILE_ID.to_string()
+        };
+        let target_id = self.preferred_target_id_for_profile(&profile_id);
+        let memo = self.active_memo_mut();
+        memo.selected_profile_id = profile_id;
+        memo.updated_at = now;
+        self.compose_target_id = target_id;
+    }
+
+    /// Restores local, non-content Compose choices from persisted device preferences.
+    pub fn restore_compose_selection(
+        &mut self,
+        profile_id: &str,
+        target_ids: HashMap<String, String>,
+        now: u64,
+    ) {
+        self.last_compose_profile_id = profile_id.to_string();
+        self.last_compose_target_ids = target_ids;
+        self.apply_last_compose_selection(now);
+    }
+
+    /// Returns the deliberately selected Compose target only when it is available.
+    pub fn selected_compose_target(&self) -> Option<ModelTarget> {
         self.find_target(&self.compose_target_id)
-            .unwrap_or_else(|| self.effective_target_for_profile(&self.active_memo().selected_profile_id))
     }
 
     pub fn active_memo(&self) -> &MemoRecord {
@@ -1302,6 +1393,11 @@ impl WorkspaceState {
     pub fn rewrite_blocker(&self) -> Option<RewriteBlocker> {
         let memo = self.active_memo();
         self.rewrite_blocker_for(memo, &memo.selected_profile_id, &memo.steering)
+            .or_else(|| {
+                self.find_target(&self.compose_target_id)
+                    .is_none()
+                    .then_some(RewriteBlocker::TargetUnavailable)
+            })
     }
 
     pub fn rewrite_blocker_for(
@@ -1428,7 +1524,7 @@ impl WorkspaceState {
             memo.updated_at = now;
         }
 
-        self.compose_target_id = self.default_target().id;
+        self.apply_last_compose_selection(now);
         self.sample_audio = None;
         self.candidate_transcript = None;
         self.status_notice = None;
@@ -1448,7 +1544,7 @@ impl WorkspaceState {
         }
         self.active_memo_id = memo_id.to_string();
         let prof_id = self.active_memo().selected_profile_id.clone();
-        self.compose_target_id = self.effective_target_for_profile(&prof_id).id;
+        self.compose_target_id = self.preferred_target_id_for_profile(&prof_id);
         self.sample_audio = None;
         self.candidate_transcript = None;
         self.status_notice = None;
@@ -1473,7 +1569,7 @@ impl WorkspaceState {
             self.active_memo_id = self.memos[0].id.clone();
         }
         let prof_id = self.active_memo().selected_profile_id.clone();
-        self.compose_target_id = self.effective_target_for_profile(&prof_id).id;
+        self.compose_target_id = self.preferred_target_id_for_profile(&prof_id);
         self.sample_audio = None;
         self.candidate_transcript = None;
         self.status_notice = None;
@@ -1526,16 +1622,15 @@ impl WorkspaceState {
         self.status_notice = None;
     }
 
-    /// Selects a profile in Compose and automatically updates the Compose model selection
-    /// to that profile's effective default model target.
+    /// Selects a profile in Compose and restores its last deliberate model selection.
     pub fn select_profile(&mut self, profile_id: &str, now: u64) {
         let valid =
             profile_id == FREEFORM_PROFILE_ID || self.find_profile(profile_id).is_some();
         if !valid {
             return;
         }
-        let effective_target = self.effective_target_for_profile(profile_id);
-        self.compose_target_id = effective_target.id;
+        self.compose_target_id = self.preferred_target_id_for_profile(profile_id);
+        self.last_compose_profile_id = profile_id.to_string();
 
         let memo = self.active_memo_mut();
         if memo.selected_profile_id == profile_id {
@@ -1547,11 +1642,14 @@ impl WorkspaceState {
         self.status_notice = None;
     }
 
-    /// Manually overrides the Compose model target for the current run without mutating
-    /// the selected profile's default target or Settings' app default.
+    /// Remember this model locally without mutating the shared profile or app default.
     pub fn select_compose_target(&mut self, target_id: &str) {
         if self.find_target(target_id).is_some() {
             self.compose_target_id = target_id.to_string();
+            let profile_id = self.active_memo().selected_profile_id.clone();
+            self.last_compose_profile_id = profile_id.clone();
+            self.last_compose_target_ids
+                .insert(profile_id, target_id.to_string());
             self.last_error = None;
         }
     }
@@ -1714,7 +1812,7 @@ impl WorkspaceState {
         {
             self.active_memo_id = selected_before_completion;
             let profile_id = self.active_memo().selected_profile_id.clone();
-            self.compose_target_id = self.effective_target_for_profile(&profile_id).id;
+            self.compose_target_id = self.preferred_target_id_for_profile(&profile_id);
         }
     }
 
@@ -1864,7 +1962,7 @@ impl WorkspaceState {
             self.memos.push(remote_memo);
         }
         self.active_memo_id = target_id;
-        self.compose_target_id = self.effective_target_for_profile(&selected_profile).id;
+        self.compose_target_id = self.preferred_target_id_for_profile(&selected_profile);
         self.sample_audio = None;
         self.candidate_transcript = None;
         self.status_notice = Some((StatusTone::Success, notice));
@@ -2024,7 +2122,7 @@ impl WorkspaceState {
     pub fn begin_rewrite(&mut self) -> Result<PendingRewrite, RewriteBlocker> {
         let memo_id = self.active_memo_id.clone();
         let profile_id = self.active_memo().selected_profile_id.clone();
-        let target_id = self.compose_target().id;
+        let target_id = self.compose_target_id.clone();
         let steering = self.active_memo().steering.clone();
         self.begin_rewrite_for_memo(&memo_id, &profile_id, &target_id, &steering)
     }
@@ -2043,10 +2141,11 @@ impl WorkspaceState {
         if let Some(blocker) = self.rewrite_blocker_for(&memo, profile_id, user_steering) {
             return Err(blocker);
         }
+        if self.find_target(target_id).is_none() {
+            return Err(RewriteBlocker::TargetUnavailable);
+        }
         let profile = self.find_profile(profile_id);
-        let target = self
-            .find_target(target_id)
-            .unwrap_or_else(|| self.effective_target_for_profile(profile_id));
+        let target = self.find_target(target_id).expect("target availability checked");
         let job_id = self.alloc_id("job");
         let pending = PendingRewrite {
             job_id,
@@ -2227,9 +2326,9 @@ impl WorkspaceState {
             return Err(msg);
         }
 
-        // If this profile is currently active in Compose, reflect the new effective default.
+        // A device's explicit Compose selection takes precedence over a profile default.
         if self.active_memo().selected_profile_id == profile_id {
-            self.compose_target_id = self.effective_target_for_profile(profile_id).id;
+            self.compose_target_id = self.preferred_target_id_for_profile(profile_id);
         }
         self.last_error = None;
         Ok(())
@@ -2355,7 +2454,7 @@ impl WorkspaceState {
         profile.default_target = normalized_target;
 
         if self.active_memo().selected_profile_id == id {
-            self.compose_target_id = self.effective_target_for_profile(id).id;
+            self.compose_target_id = self.preferred_target_id_for_profile(id);
         }
         self.last_error = None;
         Ok(())
@@ -2373,6 +2472,10 @@ impl WorkspaceState {
             return Ok(());
         }
         let active_was_deleted = self.active_memo().selected_profile_id == id;
+        self.last_compose_target_ids.remove(id);
+        if self.last_compose_profile_id == id {
+            self.last_compose_profile_id = FREEFORM_PROFILE_ID.to_string();
+        }
         for memo in &mut self.memos {
             if memo.selected_profile_id == id {
                 memo.selected_profile_id = FREEFORM_PROFILE_ID.to_string();
@@ -2380,7 +2483,7 @@ impl WorkspaceState {
             }
         }
         if active_was_deleted {
-            self.compose_target_id = self.default_target().id;
+            self.compose_target_id = self.preferred_target_id_for_profile(FREEFORM_PROFILE_ID);
         }
         self.last_error = None;
         Ok(())
@@ -2437,13 +2540,7 @@ impl WorkspaceState {
         }
         self.settings.default_target_id = trimmed.to_string();
         let active_profile_id = self.active_memo().selected_profile_id.clone();
-        let active_has_own_default = self
-            .find_profile(&active_profile_id)
-            .and_then(|p| p.default_target)
-            .is_some();
-        if !active_has_own_default {
-            self.compose_target_id = self.default_target().id;
-        }
+        self.compose_target_id = self.preferred_target_id_for_profile(&active_profile_id);
         self.last_error = None;
     }
 
@@ -2551,9 +2648,16 @@ impl WorkspaceState {
         if self.settings.default_target_id == target_id {
             self.settings.default_target_id = DEFAULT_TARGET_ID.to_string();
         }
+        self.last_compose_target_ids.retain(|_, target| target != target_id);
+        self.builtin_default_targets.retain(|_, target| target != target_id);
+        for profile in &mut self.custom_profiles {
+            if profile.default_target.as_deref() == Some(target_id) {
+                profile.default_target = None;
+            }
+        }
         if self.compose_target_id == target_id {
             let active_prof = self.active_memo().selected_profile_id.clone();
-            self.compose_target_id = self.effective_target_for_profile(&active_prof).id;
+            self.compose_target_id = self.preferred_target_id_for_profile(&active_prof);
         }
         self.last_error = None;
         Ok(())
@@ -2602,7 +2706,19 @@ mod tests {
     }
 
     #[test]
-    fn persisted_remote_default_waits_for_hydration_and_falls_back_when_absent() {
+    fn task_list_profile_uses_the_revised_checklist_contract() {
+        let task_list = builtin_profiles()
+            .into_iter()
+            .find(|profile| profile.id == "tasks")
+            .expect("task list profile");
+        assert!(task_list.prompt.starts_with("Maintain a checklist of requests."));
+        assert!(task_list.prompt.contains("\n- [ ] Action | Deadline\n"));
+        assert!(task_list.prompt.contains("starting immediately with \"- [ ] \""));
+        assert!(task_list.prompt.ends_with("Capitalize the first word in each field."));
+    }
+
+    #[test]
+    fn persisted_remote_default_waits_for_hydration_and_blocks_when_absent() {
         let remote_target = |id: &str| ModelTarget {
             id: id.into(),
             label: format!("Target {id}"),
@@ -2621,9 +2737,9 @@ mod tests {
         ws.restore_default_target("app-target");
 
         // A cold launch has not fetched remote targets, so retain the setting
-        // while Compose uses its ordinary local fallback.
+        // while Compose waits for the server catalog.
         assert_eq!(ws.settings.default_target_id, "app-target");
-        assert_eq!(ws.compose_target().id, DEFAULT_TARGET_ID);
+        assert!(ws.selected_compose_target().is_none());
 
         let email = ScribeProfile {
             id: "email".into(),
@@ -2645,9 +2761,9 @@ mod tests {
         // profile target remains stronger and a per-turn selection still wins.
         assert_eq!(ws.settings.default_target_id, "app-target");
         ws.select_profile("email", 103);
-        assert_eq!(ws.compose_target().id, "profile-target");
+        assert_eq!(ws.selected_compose_target().unwrap().id, "profile-target");
         ws.select_compose_target("app-target");
-        assert_eq!(ws.compose_target().id, "app-target");
+        assert_eq!(ws.selected_compose_target().unwrap().id, "app-target");
 
         let mut unavailable = WorkspaceState::new(200);
         unavailable.restore_default_target("missing-target");
@@ -2658,8 +2774,14 @@ mod tests {
             Vec::new(),
             201,
         );
-        assert_eq!(unavailable.settings.default_target_id, "available-target");
-        assert_eq!(unavailable.compose_target().id, "available-target");
+        assert_eq!(unavailable.settings.default_target_id, "missing-target");
+        assert_eq!(unavailable.compose_target_id, "missing-target");
+        assert!(unavailable.selected_compose_target().is_none());
+        unavailable.update_transcript("Book a room.".into(), 202);
+        assert_eq!(
+            unavailable.rewrite_blocker(),
+            Some(RewriteBlocker::TargetUnavailable)
+        );
     }
 
     #[test]
@@ -2680,11 +2802,11 @@ mod tests {
 
         // Selecting Email in Compose auto-updates compose_target to llm.primary
         ws.select_profile("email", 101);
-        assert_eq!(ws.compose_target().model, "llm.primary");
+        assert_eq!(ws.selected_compose_target().unwrap().model, "llm.primary");
 
-        // Manual override in Compose overrides for this run only without mutating profile
+        // Manual override in Compose stays local to this device.
         ws.select_compose_target("secondary");
-        assert_eq!(ws.compose_target().model, "llm.secondary");
+        assert_eq!(ws.selected_compose_target().unwrap().model, "llm.secondary");
         assert_eq!(
             ws.find_profile("email").unwrap().default_target.as_deref(),
             Some("primary")
@@ -2692,7 +2814,7 @@ mod tests {
 
         // Switching to Summary (no profile default) falls back to app default (llm.voice)
         ws.select_profile("summary", 102);
-        assert_eq!(ws.compose_target().model, "llm.voice");
+        assert_eq!(ws.selected_compose_target().unwrap().model, "llm.voice");
 
         // Create a custom model and assign it to a custom profile, then delete the custom model -> graceful fallback!
         let custom_model = ws
@@ -2723,7 +2845,7 @@ mod tests {
             "gpt-4.1-mini"
         );
         ws.select_profile(&custom_prof.id, 103);
-        assert_eq!(ws.compose_target().model, "gpt-4.1-mini");
+        assert_eq!(ws.selected_compose_target().unwrap().model, "gpt-4.1-mini");
 
         // Deleting the custom model gracefully falls back to app default without error
         ws.delete_custom_target(&custom_model.id)
@@ -2732,7 +2854,7 @@ mod tests {
             ws.effective_target_for_profile(&custom_prof.id).model,
             "llm.voice"
         );
-        assert_eq!(ws.compose_target().model, "llm.voice");
+        assert_eq!(ws.selected_compose_target().unwrap().model, "llm.voice");
     }
 
     #[test]
@@ -2833,10 +2955,11 @@ mod tests {
         assert_eq!(ws.memos.len(), 1);
 
         // Clearing an already blank memo resets in place without adding empty memos to History
+        // and retains the last deliberate Compose profile.
         ws.select_profile("summary", 101);
         ws.clear_compose(102);
         assert_eq!(ws.memos.len(), 1);
-        assert_eq!(ws.active_memo().selected_profile_id, FREEFORM_PROFILE_ID);
+        assert_eq!(ws.active_memo().selected_profile_id, "summary");
 
         // Loading sample audio makes the memo worth preserving
         ws.load_sample_audio(103);
@@ -2848,6 +2971,131 @@ mod tests {
         // Clearing again while blank does not add a 3rd memo
         ws.clear_compose(105);
         assert_eq!(ws.memos.len(), 2);
+    }
+
+    #[test]
+    fn compose_selection_remembers_each_profile_and_new_memos_restore_it() {
+        let mut ws = WorkspaceState::new(100);
+
+        ws.select_profile("tasks", 101);
+        ws.select_compose_target("secondary");
+        ws.select_profile("email", 102);
+        ws.select_compose_target("primary");
+
+        ws.select_profile("tasks", 103);
+        assert_eq!(ws.compose_target_id, "secondary");
+
+        ws.new_memo(104);
+        assert_eq!(ws.active_memo().selected_profile_id, "tasks");
+        assert_eq!(ws.compose_target_id, "secondary");
+        let mut history = MemoRecord::empty("saved", 99, MemoOrigin::DesktopTyped);
+        history.remote_id = Some("saved".into());
+        history.transcript = "Earlier note".into();
+        ws.apply_remote_sync(
+            "https://scribe.example.test".into(), builtin_targets(), Vec::new(), vec![history], 105,
+        );
+        assert!(ws.active_memo().is_blank());
+        assert_eq!(ws.active_memo().selected_profile_id, "tasks");
+        assert_eq!(ws.compose_target_id, "secondary");
+    }
+
+    #[test]
+    fn remote_sync_preserves_unavailable_saved_defaults_and_selection() {
+        let mut ws = WorkspaceState::new(100);
+        ws.restore_default_target("saved-remote");
+        ws.restore_compose_selection(
+            "tasks",
+            HashMap::from([("tasks".to_string(), "saved-remote".to_string())]),
+            101,
+        );
+
+        ws.apply_remote_sync(
+            "https://scribe.example.test".to_string(),
+            vec![ModelTarget {
+                id: "published-remote".to_string(),
+                label: "Published remote".to_string(),
+                detail: "Synthetic target".to_string(),
+                model: "synthetic-model".to_string(),
+                provider: ModelProvider::AnvilServing,
+                endpoint_url: "https://scribe.example.test/v1".to_string(),
+                credential_ref: String::new(),
+                builtin: false,
+            }],
+            Vec::new(),
+            Vec::new(),
+            102,
+        );
+
+        assert_eq!(ws.settings.default_target_id, "saved-remote");
+        assert_eq!(
+            ws.last_compose_target_ids.get("tasks").map(String::as_str),
+            Some("saved-remote")
+        );
+        assert_ne!(ws.settings.default_target_id, "published-remote");
+    }
+
+    #[test]
+    fn remote_only_first_launch_uses_the_declared_target_once() {
+        let mut ws = WorkspaceState::new(100);
+        ws.apply_remote_sync(
+            "https://scribe.example.test".to_string(),
+            vec![ModelTarget {
+                id: "remote-only".to_string(),
+                label: "Remote only".to_string(),
+                detail: "Synthetic target".to_string(),
+                model: "synthetic-model".to_string(),
+                provider: ModelProvider::AnvilServing,
+                endpoint_url: "https://scribe.example.test/v1".to_string(),
+                credential_ref: String::new(),
+                builtin: false,
+            }],
+            Vec::new(),
+            Vec::new(),
+            101,
+        );
+
+        assert_eq!(ws.settings.default_target_id, "remote-only");
+        assert_eq!(ws.compose_target_id, "remote-only");
+        assert!(ws.selected_compose_target().is_some());
+    }
+
+    #[test]
+    fn server_switch_keeps_the_active_memo_profile_but_forgets_old_target_choices() {
+        let target = |id: &str| ModelTarget {
+            id: id.to_string(),
+            label: id.to_string(),
+            detail: "Synthetic target".to_string(),
+            model: id.to_string(),
+            provider: ModelProvider::AnvilServing,
+            endpoint_url: String::new(),
+            credential_ref: String::new(),
+            builtin: false,
+        };
+        let mut ws = WorkspaceState::new(100);
+        ws.apply_remote_sync(
+            "https://first.example.test".to_string(),
+            vec![target("first-target")],
+            Vec::new(),
+            Vec::new(),
+            101,
+        );
+        ws.select_profile("tasks", 102);
+        ws.select_default_target("first-target");
+        ws.select_compose_target("first-target");
+        ws.update_transcript("Keep this memo.".to_string(), 103);
+
+        ws.apply_remote_sync(
+            "https://second.example.test".to_string(),
+            vec![target("second-target")],
+            Vec::new(),
+            Vec::new(),
+            104,
+        );
+
+        assert_eq!(ws.active_memo().selected_profile_id, "tasks");
+        assert!(!ws.last_compose_target_ids.contains_key("tasks"));
+        assert_eq!(ws.settings.default_target_id, "second-target");
+        assert_ne!(ws.compose_target_id, "first-target");
     }
 
     #[test]
@@ -2911,7 +3159,7 @@ mod tests {
 
         ws.select_profile(&created.id, 101);
         assert_eq!(ws.active_memo().selected_profile_id, "standup-update");
-        assert_eq!(ws.compose_target().model, "llm.primary");
+        assert_eq!(ws.selected_compose_target().unwrap().model, "llm.primary");
 
         ws.update_custom_profile(
             &created.id,
@@ -2922,7 +3170,7 @@ mod tests {
         )
         .expect("custom profile updated");
         assert_eq!(ws.find_profile(&created.id).unwrap().label, "Daily standup");
-        assert_eq!(ws.compose_target().model, "llm.secondary");
+        assert_eq!(ws.selected_compose_target().unwrap().model, "llm.secondary");
 
         let dup = ws.duplicate_profile("email").expect("duplicated email");
         assert!(!dup.builtin);
@@ -2932,7 +3180,7 @@ mod tests {
         ws.delete_custom_profile(&created.id)
             .expect("deleted custom profile");
         assert_eq!(ws.active_memo().selected_profile_id, FREEFORM_PROFILE_ID);
-        assert_eq!(ws.compose_target().model, "llm.voice");
+        assert_eq!(ws.selected_compose_target().unwrap().model, "llm.voice");
     }
 
     #[test]

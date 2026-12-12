@@ -61,10 +61,13 @@
             <select id="browser-profile"></select>
           </label>
           <div id="browser-target-slot" class="browser-target-slot"></div>
-          <label class="select" for="browser-prompt">
-            <span>Instructions</span>
+          <div class="select">
+            <div class="browser-prompt-head">
+              <label for="browser-prompt">Instructions</label>
+              <button id="browser-expand" type="button" class="btn-ghost" aria-haspopup="dialog">Expand</button>
+            </div>
             <textarea id="browser-prompt" rows="3" maxlength="2048" placeholder="Use the selected profile instructions"></textarea>
-          </label>
+          </div>
           <div class="browser-device-row">
             <label class="select" for="browser-mic">
               <span>Microphone</span>
@@ -286,6 +289,17 @@
 
     <footer id="foot" class="foot">Configure your own Anvil Scribe server in Settings. Nothing is sent until you connect.</footer>
   </main>
+  <dialog id="browser-editor" aria-labelledby="browser-editor-title">
+    <h2 id="browser-editor-title">Edit instructions</h2>
+    <textarea id="browser-editor-text" maxlength="2048" aria-label="Instructions"></textarea>
+    <div class="browser-prompt-head">
+      <button id="browser-restore" type="button" class="btn-ghost">Reset to profile</button>
+      <div class="btn-group">
+        <button id="browser-discard" type="button" class="btn-ghost">Cancel</button>
+        <button id="browser-apply" type="button" class="btn-primary">Apply</button>
+      </div>
+    </div>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <!-- Fallback when the host blocks the clipboard API: the text is selected for a manual copy. -->
   <div id="copy-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="copy-title" hidden>

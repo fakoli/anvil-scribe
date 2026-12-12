@@ -315,7 +315,7 @@ html.studio {
   & .card { padding: 15px; }
   & .card-head { min-height: 34px; }
   & h2 { font-size: 1rem; letter-spacing: -.015em; }
-  & h3, & .source-card > .select > span { font-size: .86rem; text-transform: none; letter-spacing: 0; color: var(--foreground); font-weight: 600; }
+  & h3, & .browser-prompt-head label { font-size: .86rem; text-transform: none; letter-spacing: 0; color: var(--foreground); font-weight: 600; }
   & :is(select, textarea, input) { font-weight: 400; background: var(--card); border-color: var(--edge); }
   & select { text-overflow: ellipsis; }
   & textarea { resize: none; padding: .75rem; line-height: 1.55; }
@@ -340,6 +340,15 @@ html.studio {
   & #view-compose[data-state="recording"] #browser-transcript { border-color: var(--destructive); }
   & .source-card > .select { flex: none; gap: 8px; }
   & #browser-prompt { height: clamp(5rem, 13vh, 9rem); }
+  & .browser-prompt-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  & #browser-expand { padding: 0 6px; min-height: 24px; line-height: 1; background: transparent; border-color: transparent; color: var(--primary); }
+  & #browser-expand:hover { background: var(--muted); }
+  & #browser-editor {
+    width: min(43rem, 94vw); background: var(--card); color: var(--foreground); padding: 1rem;
+    border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
+  }
+  & #browser-editor::backdrop { background: rgb(12 19 28 / 45%); }
+  & #browser-editor-text { display: block; height: clamp(8rem, 54dvh, 30rem); margin-block: 1rem; }
   & .browser-transcript-actions { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
   & #run { min-width: 7rem; }
   & .notebook { grid-template: minmax(0, 1fr) / minmax(0, 1fr); background: var(--nb-sheet); }
