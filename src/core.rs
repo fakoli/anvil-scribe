@@ -1240,25 +1240,13 @@ impl WorkspaceState {
         self.all_targets().into_iter().find(|t| t.id == target_id)
     }
 
-    /// App-level default model configured in Settings, falling back to an available target.
-    pub fn default_target(&self) -> ModelTarget {
+    /// An empty or incomplete catalog cannot supply a model for History or Settings.
+    pub fn default_target(&self) -> Option<ModelTarget> {
         self.find_target(&self.settings.default_target_id)
-            .or_else(|| self.find_target(DEFAULT_TARGET_ID))
-            .or_else(|| self.all_targets().into_iter().next())
-            .unwrap_or_else(|| builtin_targets().into_iter().next().expect("builtin targets exist"))
     }
 
-    /// Resolves the effective model target for a profile: uses the profile's `default_target`
-    /// if set and still present in `all_targets()`, otherwise falls back cleanly to app default.
-    pub fn effective_target_for_profile(&self, profile_id: &str) -> ModelTarget {
-        if let Some(profile) = self.find_profile(profile_id) {
-            if let Some(ref tid) = profile.default_target {
-                if let Some(target) = self.find_target(tid) {
-                    return target;
-                }
-            }
-        }
-        self.default_target()
+    pub fn effective_target_for_profile(&self, profile_id: &str) -> Option<ModelTarget> {
+        self.find_target(&self.configured_target_id_for_profile(profile_id))
     }
 
     fn configured_target_id_for_profile(&self, profile_id: &str) -> String {
@@ -2830,7 +2818,7 @@ mod tests {
         let mut ws = WorkspaceState::new(100);
 
         // App default starts as llm.voice ("voice")
-        assert_eq!(ws.effective_target_for_profile("email").model, "llm.voice");
+        assert_eq!(ws.effective_target_for_profile("email").unwrap().model, "llm.voice");
 
         // Assign "primary" (llm.primary) to built-in Email profile without mutating prompt
         let orig_prompt = ws.find_profile("email").unwrap().prompt;
@@ -2839,7 +2827,7 @@ mod tests {
         let email = ws.find_profile("email").unwrap();
         assert_eq!(email.prompt, orig_prompt);
         assert_eq!(email.default_target.as_deref(), Some("primary"));
-        assert_eq!(ws.effective_target_for_profile("email").model, "llm.primary");
+        assert_eq!(ws.effective_target_for_profile("email").unwrap().model, "llm.primary");
 
         // Selecting Email in Compose auto-updates compose_target to llm.primary
         ws.select_profile("email", 101);
@@ -2882,7 +2870,7 @@ mod tests {
             .expect("custom profile with default target");
 
         assert_eq!(
-            ws.effective_target_for_profile(&custom_prof.id).model,
+            ws.effective_target_for_profile(&custom_prof.id).unwrap().model,
             "gpt-4.1-mini"
         );
         ws.select_profile(&custom_prof.id, 103);
@@ -2892,7 +2880,7 @@ mod tests {
         ws.delete_custom_target(&custom_model.id)
             .expect("deleted custom target");
         assert_eq!(
-            ws.effective_target_for_profile(&custom_prof.id).model,
+            ws.effective_target_for_profile(&custom_prof.id).unwrap().model,
             "llm.voice"
         );
         assert_eq!(ws.selected_compose_target().unwrap().model, "llm.voice");
@@ -3196,6 +3184,8 @@ mod tests {
         );
         ws.update_transcript("Draft".to_string(), 103);
         assert!(ws.find_target("first-target").is_none());
+        assert!(ws.default_target().is_none());
+        assert!(ws.effective_target_for_profile("tasks").is_none());
         assert!(ws.find_profile("remote-profile").is_none());
         assert!(ws.selected_compose_target().is_none());
         assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::TargetUnavailable));
@@ -3716,7 +3706,7 @@ mod tests {
         assert!(ws.is_remote_connected());
         assert!(ws.needs_first_send_confirmation());
         assert_eq!(
-            ws.effective_target_for_profile("email").model,
+            ws.effective_target_for_profile("email").unwrap().model,
             "llm.primary"
         );
         // Fail-closed Glasses provenance enforced on sync

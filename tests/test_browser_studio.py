@@ -492,7 +492,6 @@ class BrowserStudioTest(unittest.TestCase):
         page.click("#tab-profiles")
         page.click("#tab-history")
         page.click("#history-new-memo")
-        page.click("#new-memo")
         self.assertEqual(page.input_value("#browser-profile"), "notes")
         self.assertEqual(page.input_value("#target"), "detailed")
         self.assertEqual(page.input_value("#browser-prompt"), "Temporary instructions")

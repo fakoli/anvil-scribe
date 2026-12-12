@@ -235,7 +235,14 @@ impl PendingSendRequest {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileCreation {
+    Saving,
+    LocalOnly,
+}
+
 pub struct AnvilScribeApp {
+    profile_creations: HashMap<String, ProfileCreation>,
     focus_handle: FocusHandle,
     workspace: WorkspaceState,
     remote_client: Option<ScribeClient>,
@@ -577,6 +584,7 @@ impl AnvilScribeApp {
             draft_conn_mode: workspace.settings.connection_mode,
             auto_connect_on_launch,
             pending_server_url: None,
+            profile_creations: HashMap::new(),
             workspace,
             remote_client: None,
             remote_session_gen: 0,
@@ -1395,8 +1403,7 @@ impl AnvilScribeApp {
                                 if matches!(error, ScribeError::UnknownOutcome)
                                     && let Some(idempotency_key) = live_draft_key
                                 {
-                                    let target = this.workspace.find_target(&selected_target_id)
-                                        .unwrap_or_else(|| this.workspace.default_target());
+                                    let target = this.workspace.find_target(&selected_target_id);
                                     this.workspace.mark_job_unresolved(
                                         None,
                                         UnresolvedJob {
@@ -1408,8 +1415,10 @@ impl AnvilScribeApp {
                                                 .map(|profile| profile.label)
                                                 .unwrap_or_else(|| "Live draft".to_string()),
                                             target_id: selected_target_id.clone(),
-                                            target_label: target.label,
-                                            target_model: target.model,
+                                            target_label: target.as_ref().map(|t| t.label.clone())
+                                                .unwrap_or_else(|| selected_target_id.clone()),
+                                            target_model: target.map(|t| t.model)
+                                                .unwrap_or_else(|| selected_target_id.clone()),
                                             steering: selected_steering.clone(),
                                             source_revision: remote_revision,
                                             steering_revision: draft_revision,
@@ -1786,6 +1795,13 @@ impl AnvilScribeApp {
     }
 
     fn connect_or_sync_remote(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.is_remote_connected()
+            && self.profile_creations.values().any(|state| *state == ProfileCreation::Saving)
+        {
+            self.workspace.last_error = Some("Wait for the profile to finish saving before syncing.".to_string());
+            cx.notify();
+            return;
+        }
         if self.workspace.workspace_locked() {
             return;
         }
@@ -1900,6 +1916,7 @@ impl AnvilScribeApp {
                             unix_now_ms(),
                         );
                         this.pending_server_url = None;
+                        this.profile_creations.clear();
                         this.persist_settings();
                         this.sync_active_memo_to_inputs(cx);
                     }
@@ -2458,6 +2475,9 @@ impl AnvilScribeApp {
         target_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.workspace.is_remote_connected() && self.profile_creations.contains_key(profile_id) {
+            return;
+        }
         if self
             .workspace
             .set_profile_default_target(profile_id, target_id.clone())
@@ -2489,8 +2509,58 @@ impl AnvilScribeApp {
         cx.notify();
     }
 
-    fn delete_profile_with_sync(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+    fn selectable_profiles(&self) -> Vec<crate::core::ScribeProfile> {
+        let mut profiles = self.workspace.all_profiles();
+        if self.workspace.is_remote_connected() {
+            profiles.retain(|profile| !self.profile_creations.contains_key(&profile.id));
+        }
+        profiles
+    }
+
+    fn sync_created_profile(&mut self, profile: crate::core::ScribeProfile, cx: &mut Context<Self>) {
+        let local_id = profile.id.clone();
+        self.selected_profile_detail_id = local_id.clone();
         let Some((client, session_gen)) = self.active_remote_client() else {
+            return;
+        };
+        self.profile_creations.insert(local_id.clone(), ProfileCreation::Saving);
+        cx.spawn(async move |weak, cx| {
+            let result = cx.background_executor().spawn(async move {
+                client.create_profile(
+                    &profile.label, &profile.description, &profile.prompt, profile.default_target.as_deref(),
+                )
+            }).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.remote_session_gen != session_gen {
+                    return;
+                }
+                match result {
+                    Ok(remote) => {
+                        this.profile_creations.remove(&local_id);
+                        this.workspace.rekey_custom_profile(&local_id, remote.id.clone());
+                        if this.selected_profile_detail_id == local_id {
+                            this.selected_profile_detail_id = remote.id;
+                        }
+                        this.persist_settings();
+                    }
+                    Err(err) => {
+                        this.profile_creations.insert(local_id, ProfileCreation::LocalOnly);
+                        this.workspace.last_error = Some(err.user_message().to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn delete_profile_with_sync(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        let remote = match (self.active_remote_client(), self.profile_creations.get(profile_id)) {
+            (Some(_), Some(ProfileCreation::Saving)) => return,
+            (_, Some(ProfileCreation::LocalOnly)) => None,
+            (remote, _) => remote,
+        };
+        let Some((client, session_gen)) = remote else {
+            self.profile_creations.remove(profile_id);
             if self.workspace.delete_custom_profile(profile_id).is_ok() {
                 self.selected_profile_detail_id = "note".to_string();
                 self.persist_settings();
@@ -2780,14 +2850,11 @@ impl AnvilScribeApp {
             .unwrap_or_else(|| "email".to_string())
     }
 
-    fn history_row_target_id(&self, memo_id: &str) -> String {
-        if let Some(tid) = self.history_reencode_target.get(memo_id) {
-            if self.workspace.find_target(tid).is_some() {
-                return tid.clone();
-            }
+    fn history_row_target(&self, memo_id: &str) -> Option<crate::core::ModelTarget> {
+        if let Some(id) = self.history_reencode_target.get(memo_id) {
+            return self.workspace.find_target(id);
         }
-        let prof_id = self.history_row_profile_id(memo_id);
-        self.workspace.effective_target_for_profile(&prof_id).id
+        self.workspace.effective_target_for_profile(&self.history_row_profile_id(memo_id))
     }
 
     // -----------------------------------------------------------------------
@@ -2840,45 +2907,8 @@ impl AnvilScribeApp {
                 prompt: prompt.clone(),
                 default_target: default_target.clone(),
             }) {
-                let local_id = created.id.clone();
                 self.creating_profile = false;
-                self.selected_profile_detail_id = local_id.clone();
-                if let Some((client, session_gen)) = self.active_remote_client() {
-                    cx.spawn(async move |weak, cx| {
-                        let res = cx
-                            .background_executor()
-                            .spawn(async move {
-                                client.create_profile(
-                                    &label,
-                                    &description,
-                                    &prompt,
-                                    default_target.as_deref(),
-                                )
-                            })
-                            .await;
-                        let _ = weak.update(cx, |this, cx| {
-                            if this.remote_session_gen != session_gen {
-                                return;
-                            }
-                            match res {
-                                Ok(remote_prof) => {
-                                    this.workspace
-                                        .rekey_custom_profile(&local_id, remote_prof.id.clone());
-                                    if this.selected_profile_detail_id == local_id {
-                                        this.selected_profile_detail_id = remote_prof.id;
-                                    }
-                                    this.persist_settings();
-                                }
-                                Err(err) => {
-                                    this.workspace.last_error =
-                                        Some(err.user_message().to_string());
-                                }
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }
+                self.sync_created_profile(created, cx);
             }
         } else if let Some(edit_id) = self.editing_profile_id.clone() {
             if self
@@ -3355,12 +3385,12 @@ impl AnvilScribeApp {
 
     fn target_display_label(&self, target_id: Option<&str>) -> String {
         match target_id {
-            None => format!("App default ({})", self.workspace.default_target().model),
-            Some(tid) => match self.workspace.find_target(tid) {
-                Some(target) => format!("{} ({})", target.label, target.model),
-                None => format!("App default ({})", self.workspace.default_target().model),
-            },
+            Some(id) => self.workspace.find_target(id)
+                .map(|target| format!("{} ({})", target.label, target.model)),
+            None => self.workspace.default_target()
+                .map(|target| format!("App default ({})", target.model)),
         }
+        .unwrap_or_else(|| "Model unavailable".to_string())
     }
 
     // -----------------------------------------------------------------------
@@ -4227,7 +4257,7 @@ impl AnvilScribeApp {
         let t = self.theme();
         let is_open = self.open_menu == OpenMenu::ComposeProfile;
         let selected_id = self.workspace.active_memo().selected_profile_id.clone();
-        let all = self.workspace.all_profiles();
+        let all = self.selectable_profiles();
         let builtins: Vec<_> = all.iter().filter(|p| p.builtin).cloned().collect();
         let customs: Vec<_> = all.iter().filter(|p| !p.builtin).cloned().collect();
 
@@ -5264,20 +5294,17 @@ impl AnvilScribeApp {
         let has_transcript = !memo.transcript.trim().is_empty();
         let selected_out = memo.active_output().cloned();
         let reencode_prof_id = self.history_row_profile_id(&memo_id);
-        let reencode_target_id = self.history_row_target_id(&memo_id);
+        let reencode_target = self.history_row_target(&memo_id);
         let reencode_prof_label = self
             .workspace
             .find_profile(&reencode_prof_id)
             .map(|p| p.label)
             .unwrap_or_else(|| "Freeform".to_string());
-        let reencode_target_label = self
-            .workspace
-            .find_target(&reencode_target_id)
-            .map(|tg| format!("{} ({})", tg.label, tg.model))
-            .unwrap_or_else(|| {
-                let d = self.workspace.default_target();
-                format!("{} ({})", d.label, d.model)
-            });
+        let reencode_target_label = reencode_target.as_ref()
+            .map(|target| format!("{} ({})", target.label, target.model))
+            .unwrap_or_else(|| "Model unavailable".to_string());
+        let reencode_target_id = reencode_target.as_ref()
+            .map(|target| target.id.as_str()).unwrap_or_default();
 
         let row_feedback = self
             .history_feedback
@@ -5328,7 +5355,7 @@ impl AnvilScribeApp {
 
         let gen_memo_id = memo_id.clone();
         let gen_prof_id = reencode_prof_id.clone();
-        let gen_target_id = reencode_target_id.clone();
+        let gen_target_id = reencode_target_id.to_string();
         let gen_steering = memo.steering.clone();
 
         div()
@@ -5658,7 +5685,7 @@ impl AnvilScribeApp {
                             ))
                             .child(self.render_history_model_dropdown(
                                 &memo_id,
-                                &reencode_target_id,
+                                reencode_target_id,
                                 &reencode_target_label,
                                 cx,
                             ))
@@ -5669,7 +5696,7 @@ impl AnvilScribeApp {
                                 None,
                                 ButtonKind::Primary,
                                 true,
-                                !has_transcript || self.workspace.workspace_locked(),
+                                !has_transcript || reencode_target.is_none() || self.workspace.workspace_locked(),
                                 move |this, _, window, cx| {
                                     this.request_rewrite_for_memo(
                                         gen_memo_id.clone(),
@@ -5705,7 +5732,7 @@ impl AnvilScribeApp {
         let t = self.theme();
         let is_open = matches!(&self.open_menu, OpenMenu::HistoryProfile(id) if id == memo_id);
         let mid_trigger = memo_id.to_string();
-        let all = self.workspace.all_profiles();
+        let all = self.selectable_profiles();
         let builtins: Vec<_> = all.iter().filter(|p| p.builtin).cloned().collect();
         let customs: Vec<_> = all.iter().filter(|p| !p.builtin).cloned().collect();
 
@@ -5774,9 +5801,8 @@ impl AnvilScribeApp {
                         p.label,
                         active,
                         move |this, cx| {
-                            let eff = this.workspace.effective_target_for_profile(&pid).id;
                             this.history_reencode_profile.insert(mid.clone(), pid.clone());
-                            this.history_reencode_target.insert(mid.clone(), eff);
+                            this.history_reencode_target.remove(&mid);
                             this.open_menu = OpenMenu::None;
                             cx.notify();
                         },
@@ -5794,9 +5820,8 @@ impl AnvilScribeApp {
                             p.label,
                             active,
                             move |this, cx| {
-                                let eff = this.workspace.effective_target_for_profile(&pid).id;
                                 this.history_reencode_profile.insert(mid.clone(), pid.clone());
-                                this.history_reencode_target.insert(mid.clone(), eff);
+                                this.history_reencode_target.remove(&mid);
                                 this.open_menu = OpenMenu::None;
                                 cx.notify();
                             },
@@ -6188,6 +6213,7 @@ impl AnvilScribeApp {
         let dup_id = profile.id.clone();
         let edit_id = profile.id.clone();
         let del_id = profile.id.clone();
+        let creation = self.profile_creations.get(&del_id).copied().filter(|_| self.workspace.is_remote_connected());
         let prompt_for_copy = profile.prompt.clone();
         let prompt_flash_key = format!("prof-prompt-{pid}");
         let prompt_flash_key_cb = prompt_flash_key.clone();
@@ -6250,7 +6276,7 @@ impl AnvilScribeApp {
                                 None,
                                 ButtonKind::Primary,
                                 true,
-                                false,
+                                creation.is_some(),
                                 move |this, _, _, cx| {
                                     this.workspace.select_profile(&use_id, unix_now_ms());
                                     this.active_tab = WorkspaceTab::Compose;
@@ -6269,56 +6295,7 @@ impl AnvilScribeApp {
                                 false,
                                 move |this, _, _, cx| {
                                     if let Ok(dup) = this.workspace.duplicate_profile(&dup_id) {
-                                        let local_id = dup.id.clone();
-                                        this.selected_profile_detail_id = local_id.clone();
-                                        if let Some((client, session_gen)) =
-                                            this.active_remote_client()
-                                        {
-                                            let label = dup.label;
-                                            let desc = dup.description;
-                                            let prompt = dup.prompt;
-                                            let target = dup.default_target;
-                                            cx.spawn(async move |weak, cx| {
-                                                let res = cx
-                                                    .background_executor()
-                                                    .spawn(async move {
-                                                        client.create_profile(
-                                                            &label,
-                                                            &desc,
-                                                            &prompt,
-                                                            target.as_deref(),
-                                                        )
-                                                    })
-                                                    .await;
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    if this.remote_session_gen != session_gen {
-                                                        return;
-                                                    }
-                                                    match res {
-                                                        Ok(remote_prof) => {
-                                                            this.workspace.rekey_custom_profile(
-                                                                &local_id,
-                                                                remote_prof.id.clone(),
-                                                            );
-                                                            if this.selected_profile_detail_id
-                                                                == local_id
-                                                            {
-                                                                this.selected_profile_detail_id =
-                                                                    remote_prof.id;
-                                                            }
-                                                            this.persist_settings();
-                                                        }
-                                                        Err(err) => {
-                                                            this.workspace.last_error = Some(
-                                                                err.user_message().to_string(),
-                                                            );
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                        }
+                                        this.sync_created_profile(dup, cx);
                                     }
                                     cx.notify();
                                 },
@@ -6332,18 +6309,18 @@ impl AnvilScribeApp {
                                     None,
                                     ButtonKind::Default,
                                     false,
-                                    false,
+                                    creation.is_some(),
                                     move |this, _, _, cx| this.begin_edit_profile(&edit_id, cx),
                                     cx,
                                 ))
                                 .child(self.icon_button(
                                     format!("btn-del-prof-{del_id}"),
                                     Icon::Trash,
-                                    "Delete profile",
+                                    if creation == Some(ProfileCreation::Saving) { "Saving profile" } else { "Delete profile" },
                                     None,
                                     ButtonKind::Danger,
                                     false,
-                                    false,
+                                    creation == Some(ProfileCreation::Saving),
                                     move |this, _, _, cx| {
                                         this.delete_profile_with_sync(&del_id, cx);
                                     },
@@ -6359,22 +6336,25 @@ impl AnvilScribeApp {
                     .text_color(t.muted)
                     .child(profile.description.clone()),
             )
-            // Default model card (editable for BOTH built-in & custom profiles)
-            .child(
+            .child(if let Some(state) = creation {
+                let message = match state {
+                    ProfileCreation::Saving => "Saving profile…",
+                    ProfileCreation::LocalOnly => "Save failed. Copy the prompt before syncing, or delete this local copy.",
+                };
+                div().text_color(t.warn).child(message).into_any_element()
+            } else {
                 self.settings_card("Default model", None)
                     .child(
                         div()
                             .text_size(rems(0.82))
                             .text_color(t.muted)
-                            .child("Automatically selected when you pick this profile in Compose or History. You can still override per run."),
+                            .child("Used until you choose another model for this profile in Compose."),
                     )
                     .child(self.render_profile_detail_target_picker(
-                        &pid,
-                        profile.default_target.as_deref(),
-                        &target_label,
-                        cx,
-                    )),
-            )
+                        &pid, profile.default_target.as_deref(), &target_label, cx,
+                    ))
+                    .into_any_element()
+            })
             // Read-only Prompt card with Copy icon button
             .child(
                 div()
@@ -6541,7 +6521,7 @@ impl AnvilScribeApp {
         let t = self.theme();
         let is_open = self.open_menu == OpenMenu::ProfileDetailTarget;
         let all_targets = self.workspace.all_targets();
-        let app_default_label = format!("App default ({})", self.workspace.default_target().model);
+        let app_default_label = self.target_display_label(None);
 
         div()
             .relative()
@@ -6646,7 +6626,7 @@ impl AnvilScribeApp {
         let is_open = self.open_menu == OpenMenu::ProfileFormTarget;
         let current_target = self.profile_form_default_target.as_deref();
         let all_targets = self.workspace.all_targets();
-        let app_default_label = format!("App default ({})", self.workspace.default_target().model);
+        let app_default_label = self.target_display_label(None);
 
         div()
             .flex()
@@ -7328,7 +7308,9 @@ impl AnvilScribeApp {
     fn render_settings_models(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
         let settings = &self.workspace.settings;
-        let default_target = self.workspace.default_target();
+        let default_target = self.workspace.default_target()
+            .map(|target| format!("{} ({})", target.label, target.model))
+            .unwrap_or_else(|| "Model unavailable".to_string());
         let targets = self.workspace.all_targets();
 
         let target_cards: Vec<AnyElement> = targets
@@ -7494,7 +7476,7 @@ impl AnvilScribeApp {
                 self.settings_card(
                     "Default model",
                     Some(self.pill(
-                        format!("{} ({})", default_target.label, default_target.model),
+                        default_target,
                         PillTone::Brand,
                     )),
                 )
