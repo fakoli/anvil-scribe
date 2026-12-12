@@ -477,29 +477,9 @@ pub fn is_valid_http_url(value: &str) -> bool {
     !host.is_empty()
 }
 
-/// Composes the effective steering string sent to a rewrite route.
-///
-/// In freeform mode (`profile.is_none()`), steering is returned verbatim.
-pub fn compose_rewrite_steering(profile: Option<&ScribeProfile>, freeform_steering: &str) -> String {
-    let Some(profile) = profile else {
-        return freeform_steering.to_string();
-    };
-    let extra = freeform_steering.trim();
-    if extra.is_empty() {
-        profile.prompt.clone()
-    } else {
-        format!("{}\n\nAdditional steering:\n{}", profile.prompt, extra)
-    }
-}
-
 /// Exact UTF-8 byte length of a string.
 pub fn utf8_byte_len(value: &str) -> usize {
     value.len()
-}
-
-/// Exact UTF-8 byte length of the composed steering that will be sent.
-pub fn effective_steering_bytes(profile: Option<&ScribeProfile>, freeform_steering: &str) -> usize {
-    utf8_byte_len(&compose_rewrite_steering(profile, freeform_steering))
 }
 
 /// Deterministic offline synthetic fixture rewrite: collapses whitespace runs and trims.
@@ -799,6 +779,7 @@ pub enum RecordingState {
         /// The formatted text currently visible in the Source editor.
         live_draft: String,
         accepted_preview_revision: u64,
+        consecutive_preview_failures: u8,
         /// Optional live RMS meter levels (`0..=100` per bar) from native microphone capture.
         live_levels_pct: Option<[u8; 4]>,
     },
@@ -995,8 +976,6 @@ impl WorkspaceState {
         self.builtin_default_targets.clear();
         self.settings.default_target_id = DEFAULT_TARGET_ID.to_string();
         self.settings.default_target_is_explicit = false;
-        let active_profile_id = self.active_memo().selected_profile_id.clone();
-        self.compose_target_id = self.preferred_target_id_for_profile(&active_profile_id);
     }
 
     pub fn set_connection_error(&mut self, message: String) {
@@ -1075,6 +1054,13 @@ impl WorkspaceState {
             }
         }
         self.custom_profiles = next_custom;
+        // Only a successful full catalog refresh retires other devices' deletions.
+        // Keep preferences for missing models on profiles that still exist.
+        self.last_compose_target_ids.retain(|id, _| {
+            id == FREEFORM_PROFILE_ID
+                || is_builtin_profile_id(id)
+                || self.custom_profiles.iter().any(|profile| profile.id == *id)
+        });
 
         // Sync must not replace an empty Compose draft with the newest item in History.
         let active = self.active_memo();
@@ -1397,10 +1383,9 @@ impl WorkspaceState {
         utf8_byte_len(&self.active_memo().transcript)
     }
 
-    pub fn active_effective_steering_bytes(&self) -> usize {
-        let memo = self.active_memo();
-        let profile = self.find_profile(&memo.selected_profile_id);
-        effective_steering_bytes(profile.as_ref(), &memo.steering)
+    /// A preset is already resolved by the server. Only user instructions count.
+    pub fn active_steering_bytes(&self) -> usize {
+        utf8_byte_len(self.active_memo().steering.trim())
     }
 
     pub fn rewrite_blocker(&self) -> Option<RewriteBlocker> {
@@ -1440,9 +1425,7 @@ impl WorkspaceState {
         if utf8_byte_len(&memo.transcript) > FIXTURE_LIMITS.transcript_bytes {
             return Some(RewriteBlocker::TranscriptTooLarge);
         }
-        let profile = self.find_profile(profile_id);
-        if effective_steering_bytes(profile.as_ref(), user_steering) > FIXTURE_LIMITS.steering_bytes
-        {
+        if utf8_byte_len(user_steering.trim()) > FIXTURE_LIMITS.steering_bytes {
             return Some(RewriteBlocker::SteeringTooLarge);
         }
         None
@@ -1451,9 +1434,17 @@ impl WorkspaceState {
     /// Computes the live status icon, tone, and message shown at the bottom of the Source pane.
     pub fn source_status(&self) -> (&'static str, StatusTone, String) {
         if let RecordingState::Recording {
-            live_levels_pct, ..
+            live_levels_pct, consecutive_preview_failures, ..
         } = &self.recording
         {
+            if *consecutive_preview_failures > 0 {
+                let message = if self.live_preview_paused() {
+                    "Live draft paused. Still recording. Stop to retry the remaining audio."
+                } else {
+                    "Live draft delayed. Still recording and retrying."
+                };
+                return ("\u{26a0}", StatusTone::Warning, message.to_string());
+            }
             let msg = if live_levels_pct.is_some() {
                 "Listening \u{2014} live transcript preview. Stop to keep or Cancel to discard."
             } else {
@@ -1759,6 +1750,7 @@ impl WorkspaceState {
             live_preview: String::new(),
             live_draft: String::new(),
             accepted_preview_revision: 0,
+            consecutive_preview_failures: 0,
             live_levels_pct: None,
         };
         true
@@ -1854,6 +1846,20 @@ impl WorkspaceState {
         true
     }
 
+    /// A failed chunk stays at the cursor. Bound repeat submissions without
+    /// skipping any speech. Stop still submits the entire unaccepted tail.
+    pub fn live_preview_paused(&self) -> bool {
+        matches!(self.recording, RecordingState::Recording {
+            consecutive_preview_failures: 3.., ..
+        })
+    }
+
+    pub fn note_live_preview_failure(&mut self) {
+        if let RecordingState::Recording { consecutive_preview_failures, .. } = &mut self.recording {
+            *consecutive_preview_failures = consecutive_preview_failures.saturating_add(1);
+        }
+    }
+
     /// Returns the current ephemeral formatted draft to send with the next preview segment.
     pub fn live_preview_draft(&self) -> String {
         match &self.recording {
@@ -1889,6 +1895,7 @@ impl WorkspaceState {
             live_preview,
             live_draft,
             accepted_preview_revision,
+            consecutive_preview_failures,
             ..
         } = &mut self.recording
         else {
@@ -1908,6 +1915,7 @@ impl WorkspaceState {
         }
         *live_draft = draft.to_string();
         *accepted_preview_revision = client_revision;
+        *consecutive_preview_failures = 0;
         let memo = self.active_memo_mut();
         if memo.transcript != draft {
             memo.transcript = draft.to_string();
@@ -2157,11 +2165,10 @@ impl WorkspaceState {
         if let Some(blocker) = self.rewrite_blocker_for(&memo, profile_id, user_steering) {
             return Err(blocker);
         }
-        if self.find_target(target_id).is_none() {
+        let Some(target) = self.find_target(target_id) else {
             return Err(RewriteBlocker::TargetUnavailable);
-        }
+        };
         let profile = self.find_profile(profile_id);
-        let target = self.find_target(target_id).expect("target availability checked");
         let job_id = self.alloc_id("job");
         let pending = PendingRewrite {
             job_id,
@@ -2892,21 +2899,42 @@ mod tests {
     }
 
     #[test]
-    fn steering_composition_handles_freeform_profile_and_extra_steering() {
-        assert_eq!(compose_rewrite_steering(None, "keep it brief"), "keep it brief");
-        assert_eq!(compose_rewrite_steering(None, "  exact  "), "  exact  ");
+    fn task_list_rewrite_sends_only_user_instructions_and_allows_the_full_budget() {
+        let mut ws = WorkspaceState::new(100);
+        ws.select_profile("tasks", 101);
+        ws.update_transcript("Call on Friday.".to_string(), 102);
+        assert_eq!(ws.active_steering_bytes(), 0);
+        let instructions = "é".repeat(FIXTURE_LIMITS.steering_bytes / 2);
+        ws.update_steering(format!("{instructions}x"), 103);
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::SteeringTooLarge));
+        ws.update_steering(instructions.clone(), 104);
+        assert_eq!(ws.active_steering_bytes(), FIXTURE_LIMITS.steering_bytes);
+        let pending = ws.begin_rewrite().unwrap();
+        assert_eq!(pending.profile_id, "tasks");
+        assert_eq!(pending.user_steering, instructions);
+    }
 
-        let profiles = builtin_profiles();
-        let email = profiles.iter().find(|p| p.id == "email").unwrap();
-        assert_eq!(compose_rewrite_steering(Some(email), "   "), email.prompt);
-
-        let composed = compose_rewrite_steering(Some(email), " Address it to Sam ");
-        assert!(composed.starts_with(&email.prompt));
-        assert!(composed.ends_with("\n\nAdditional steering:\nAddress it to Sam"));
-        assert_eq!(
-            effective_steering_bytes(Some(email), " Address it to Sam "),
-            composed.len()
-        );
+    #[test]
+    fn failed_previews_pause_without_losing_the_last_accepted_revision() {
+        let mut ws = WorkspaceState::new(100);
+        assert!(ws.start_live_mic_recording());
+        ws.note_live_preview_failure();
+        ws.note_live_preview_failure();
+        assert!(!ws.live_preview_paused());
+        assert!(ws.source_status().2.contains("retrying"));
+        assert!(ws.set_live_preview_result("Call", "Call on Friday", 1, 101));
+        for _ in 0..2 {
+            ws.note_live_preview_failure();
+        }
+        assert!(!ws.live_preview_paused());
+        ws.note_live_preview_failure();
+        assert!(ws.live_preview_paused());
+        assert!(ws.source_status().2.contains("Still recording"));
+        assert_eq!(ws.accepted_live_preview_revision(), 1);
+        assert_eq!(ws.live_preview_draft(), "Call on Friday");
+        assert!(ws.cancel_recording(102));
+        assert!(ws.start_live_mic_recording());
+        assert!(!ws.live_preview_paused());
     }
 
     #[test]
@@ -3281,6 +3309,9 @@ mod tests {
         assert_eq!(ws.builtin_default_targets.get("email").map(String::as_str), Some("primary"));
         ws.select_memo("remote-memo");
         ws.select_profile("remote-profile", 101);
+        ws.select_compose_target("secondary");
+        assert!(ws.last_compose_target_ids.contains_key("remote-profile"));
+        ws.last_compose_target_ids.insert("tasks".to_string(), "offline-model".to_string());
 
         ws.apply_remote_sync(
             "https://scribe.example.test".to_string(),
@@ -3291,6 +3322,8 @@ mod tests {
         );
         assert!(ws.find_profile("remote-profile").is_none());
         assert!(ws.builtin_default_targets.is_empty());
+        assert!(!ws.last_compose_target_ids.contains_key("remote-profile"));
+        assert_eq!(ws.last_compose_target_ids.get("tasks").map(String::as_str), Some("offline-model"));
         assert_eq!(ws.active_memo().selected_profile_id, "remote-profile");
         assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::ProfileUnavailable));
     }

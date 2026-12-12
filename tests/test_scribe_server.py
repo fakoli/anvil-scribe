@@ -146,10 +146,16 @@ class ScribeServerTests(unittest.TestCase):
                     "fast": service.Target(label="Fast", model="llm-fast", detail="demo", default=True),
                 },
             )
+            prompts = []
+
+            def rewrite(prompt, alias, text):
+                prompts.append(prompt)
+                return f"[{alias}] {text}", alias
+
             srv = service.make_server(
                 cfg,
                 transcribe=lambda audio: f"transcribed {len(audio)} bytes",
-                rewrite=lambda prompt, alias, text: (f"[{alias}] {text}", alias),
+                rewrite=rewrite,
             )
             port = srv.server_address[1]
             threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -217,6 +223,20 @@ class ScribeServerTests(unittest.TestCase):
                     body=json.dumps({"transcript": "x", "expectedRevision": 1, "trainingPolicy": "none"}).encode(),
                 )
                 self.assertEqual(status, 403)
+
+                # Desktop sends only a profile ID and the optional user instructions.
+                for instructions in ("", "Keep the list short."):
+                    status, _, _ = _request(
+                        port, "POST", f"/v1/memos/{text_memo['id']}/process",
+                        headers={**auth_hdr, "Content-Type": "application/json"},
+                        body=json.dumps({"profile": "tasks", "target": "fast", "steering": instructions}).encode(),
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(prompts[-1].count(service._TASK_LIST_PROMPT), 1)
+                    if instructions:
+                        self.assertEqual(prompts[-1].count(instructions), 1)
+                    else:
+                        self.assertEqual(prompts[-1], service._TASK_LIST_PROMPT)
 
                 # Process with Idempotency-Key deduplicates identical retries and rejects mismatched payloads
                 proc_hdrs = {**auth_hdr, "Content-Type": "application/json", "Idempotency-Key": "req-001"}

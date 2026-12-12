@@ -12,6 +12,7 @@
 //! - Master–Detail **Profiles** view (slim left list + focused right detail/editor pane).
 //! - Two-pane macOS / Antigravity **Settings** (`General`, `Models`, `Display`, `About`).
 
+#[cfg(feature = "test-support")]
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -29,8 +30,7 @@ use crate::audio::{AudioError, LiveMicCapture, inspect_audio_file, preview_chunk
 use crate::core::{
     ConnectionMode, DEFAULT_SCALE_INDEX, FIXTURE_IDENTITY, FIXTURE_LIMITS, FREEFORM_PROFILE_ID,
     MemoOrigin, ModelTarget, ProfileInput, RemoteConnectionStatus, RewriteBlocker, RouteMode,
-    LiveDraftCommit, ScribeProfile, StatusTone, TEXT_SCALES, TargetInput, UnresolvedJob, WorkspaceState,
-    compose_rewrite_steering,
+    LiveDraftCommit, StatusTone, TEXT_SCALES, TargetInput, UnresolvedJob, WorkspaceState,
     format_bytes, format_relative_time, validate_credential_ref,
 };
 use crate::icons::{Icon, icon};
@@ -697,7 +697,7 @@ impl AnvilScribeApp {
         client: ScribeClient,
         server_url: String,
         targets: Vec<ModelTarget>,
-        profiles: Vec<ScribeProfile>,
+        profiles: Vec<crate::core::ScribeProfile>,
         cx: &mut Context<Self>,
     ) {
         self.remote_session_gen = self.remote_session_gen.wrapping_add(1);
@@ -1056,6 +1056,7 @@ impl AnvilScribeApp {
                         let preview = if !capped
                             && meter_ticks % 17 == 0
                             && !this.live_preview_in_flight
+                            && !this.workspace.live_preview_paused()
                         {
                             let chunk = mic.next_preview_chunk(this.live_preview_cursor_samples);
                             if let Some(chunk) = chunk.as_ref().filter(|chunk| chunk.silent) {
@@ -1153,11 +1154,8 @@ impl AnvilScribeApp {
                                         cx.notify();
                                     }
                                 }
-                                Err(err) => {
-                                    this.workspace.status_notice = Some((
-                                        StatusTone::Warning,
-                                        format!("Live draft update delayed. {}", err.user_message()),
-                                    ));
+                                Err(_) => {
+                                    this.workspace.note_live_preview_failure();
                                     cx.notify();
                                 }
                             }
@@ -2073,9 +2071,8 @@ impl AnvilScribeApp {
             return;
         };
 
-        let profile_opt = self.workspace.find_profile(&pending.profile_id);
-        let composed_steering =
-            compose_rewrite_steering(profile_opt.as_ref(), &pending.user_steering);
+        // Send the ID and user edits separately. The service owns the preset.
+        let user_steering = pending.user_steering.clone();
         let idempotency_key = uuid::Uuid::new_v4().to_string();
         let origin_str = origin_wire_str(memo_snapshot.origin);
         let existing_remote_id = memo_snapshot.remote_id.clone();
@@ -2129,7 +2126,7 @@ impl AnvilScribeApp {
                             &rid,
                             &prof_id_for_out,
                             &target_id_for_out,
-                            &composed_steering,
+                            &user_steering,
                             rev,
                             &idem_for_task,
                         )
@@ -3574,7 +3571,7 @@ impl AnvilScribeApp {
         let training_excluded = memo.is_training_excluded();
         let has_transcript = !memo.transcript.trim().is_empty();
         let transcript_bytes = self.workspace.active_transcript_bytes();
-        let steering_bytes = self.workspace.active_effective_steering_bytes();
+        let steering_bytes = self.workspace.active_steering_bytes();
         let transcript_over = transcript_bytes > FIXTURE_LIMITS.transcript_bytes;
         let steering_over = steering_bytes > FIXTURE_LIMITS.steering_bytes;
         let show_transcript_meter =

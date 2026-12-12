@@ -222,9 +222,13 @@ impl PersistedSettings {
                 FREEFORM_PROFILE_ID.to_string()
             }
         };
-        let last_compose_target_ids = self
-            .last_compose_target_ids
+        // A stale or oversized file must not evict the current choice just
+        // because its profile sorts after older entries.
+        let mut choices = self.last_compose_target_ids;
+        let last_compose_target_ids = choices
+            .remove_entry(&last_compose_profile_id)
             .into_iter()
+            .chain(choices)
             .filter_map(|(profile_id, target_id)| {
                 let profile_id = profile_id.trim().to_string();
                 let target_id = target_id.trim().to_string();
@@ -555,6 +559,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_preferences_keep_the_last_selected_model() {
+        let mut choices: BTreeMap<_, _> = (0..MAX_REMEMBERED_PROFILE_TARGETS)
+            .map(|index| (format!("custom-{index}"), "other".to_string()))
+            .collect();
+        choices.insert("tasks".to_string(), "preferred".to_string());
+        let settings = PersistedSettings {
+            last_compose_profile_id: "tasks".to_string(),
+            last_compose_target_ids: choices,
+            ..PersistedSettings::default()
+        }.sanitized();
+        assert_eq!(settings.last_compose_target_ids.len(), MAX_REMEMBERED_PROFILE_TARGETS);
+        assert_eq!(settings.last_compose_target_ids.get("tasks").map(String::as_str), Some("preferred"));
     }
 
     #[test]
