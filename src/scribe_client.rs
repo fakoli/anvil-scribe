@@ -320,6 +320,26 @@ pub struct LivePreview {
     pub elapsed_ms: u64,
 }
 
+fn validate_live_preview(
+    preview: LivePreview,
+    requested_revision: u64,
+    prior_draft: &str,
+) -> Result<LivePreview, ScribeError> {
+    if preview.client_revision != requested_revision {
+        return Err(ScribeError::InvalidResponse);
+    }
+    // A true silence may preserve the prior draft. Any recognized dictation must carry a
+    // non-empty formatted draft so callers never replace a live document with stale emptiness.
+    if preview.transcript.trim().is_empty() {
+        if preview.draft != prior_draft {
+            return Err(ScribeError::InvalidResponse);
+        }
+    } else if preview.draft.trim().is_empty() {
+        return Err(ScribeError::InvalidResponse);
+    }
+    Ok(preview)
+}
+
 impl RemoteOutput {
     /// Converts a server output into a local [`MemoOutput`].
     ///
@@ -1241,7 +1261,7 @@ impl ScribeClient {
             ],
         )?;
         let url = self.endpoint(&["v1", "memos", "preview"])?;
-        self.send_json(
+        let preview = self.send_json(
             // A formatted preview may invoke the server's bounded live rewrite. It has
             // the same allowed duration as `/process`, while response semantics remain
             // non-mutating preview semantics (`is_process = false` below).
@@ -1250,7 +1270,8 @@ impl ScribeClient {
                 .header(CONTENT_TYPE, header_ct)
                 .body(body),
             false,
-        )
+        )?;
+        validate_live_preview(preview, client_revision, prior_draft)
     }
 
     /// `POST /v1/memos` (`multipart/form-data`, parts `audio`, `durationMs`, `origin`).
@@ -2070,5 +2091,17 @@ mod tests {
             Err(ScribeError::Unavailable)
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn formatted_preview_rejects_wrong_revision_and_stale_empty_draft() {
+        let preview = |transcript: &str, draft: &str, revision| LivePreview {
+            transcript: transcript.to_string(), draft: draft.to_string(), model: String::new(),
+            client_revision: revision, elapsed_ms: 0,
+        };
+        assert_eq!(validate_live_preview(preview("words", "- [ ] item", 2), 3, ""), Err(ScribeError::InvalidResponse));
+        assert_eq!(validate_live_preview(preview("words", "", 3), 3, ""), Err(ScribeError::InvalidResponse));
+        assert_eq!(validate_live_preview(preview("", "stale", 3), 3, "prior"), Err(ScribeError::InvalidResponse));
+        assert!(validate_live_preview(preview("", "prior", 3), 3, "prior").is_ok());
     }
 }

@@ -2229,7 +2229,7 @@ impl AnvilScribeApp {
                     }
                     client.save_live_draft(&request_job.remote_memo_id, &request_job.profile_id,
                         &request_job.target_id, &request_job.steering, &live.draft,
-                        fresh.revision, live.client_revision, &request_job.idempotency_key)
+                        live.expected_memo_revision, live.client_revision, &request_job.idempotency_key)
                 }).await;
                 let _ = weak.update(cx, |this, cx| {
                     if this.remote_session_gen != session_gen { return; }

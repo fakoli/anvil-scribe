@@ -1087,10 +1087,15 @@ class MemoStore:
         builtin_targets = value.get("builtinTargets", {})
         if not isinstance(profiles, list) or not isinstance(builtin_targets, dict):
             raise _Refusal(500, "profiles store is unreadable")
-        return {"profiles": profiles, "builtinTargets": builtin_targets}
+        retired = value.get("retiredProfileIds", [])
+        if not isinstance(retired, list) or any(not isinstance(key, str) for key in retired):
+            raise _Refusal(500, "profiles store is unreadable")
+        return {"profiles": profiles, "builtinTargets": builtin_targets, "retiredProfileIds": retired}
 
-    def _write_profiles_doc(self, profiles: list, builtin_targets: dict) -> None:
+    def _write_profiles_doc(self, profiles: list, builtin_targets: dict, retired: list) -> None:
         doc = {"profiles": profiles}
+        if retired:
+            doc["retiredProfileIds"] = retired
         if builtin_targets:
             doc["builtinTargets"] = builtin_targets
         _write_json(self.root / _PROFILES_FILE, doc)
@@ -1117,13 +1122,18 @@ class MemoStore:
     def builtin_targets(self) -> dict:
         return self._profiles_snapshot_locked()[1]
 
-    def save_custom_profiles(self, profiles):
-        self._write_profiles_doc(profiles, self.builtin_targets())
+    def save_custom_profiles(self, profiles, *, deleted_id=None):
+        previous = self._read_profiles_doc()
+        retired = previous.get("retiredProfileIds", [])
+        if deleted_id is not None:
+            retired.append(deleted_id)
+        self._write_profiles_doc(profiles, previous["builtinTargets"], retired)
 
     def save_builtin_targets(self, builtin_targets: dict):
         cleaned = {k: v for k, v in builtin_targets.items()
                    if k in _BUILTIN_PROFILE_IDS and isinstance(v, str) and v}
-        self._write_profiles_doc(self.custom_profiles(), cleaned)
+        previous = self._read_profiles_doc()
+        self._write_profiles_doc(previous["profiles"], cleaned, previous.get("retiredProfileIds", []))
 
 
 def _builtin_profiles(builtin_targets: Optional[Mapping[str, str]] = None):
@@ -1439,8 +1449,17 @@ def make_server(config: ScribeConfig, *,
                 raise _Refusal(409, "transcript revision conflict")
             if idempotency_key in store._read_jobs_locked(memo_id):
                 raise _Refusal(409, "Idempotency-Key is already used by a server rewrite")
-            profile_label = ("Freeform" if profile_id == FREEFORM_PROFILE_ID else next(
-                (label for known_id, label, _, _ in BUILTIN_PROFILES if known_id == profile_id), profile_id))
+            if profile_id == FREEFORM_PROFILE_ID:
+                profile_label = "Freeform"
+            else:
+                known = find_profile_locked(profile_id)
+                if known is not None:
+                    profile_label = known["label"]
+                elif profile_id in store._read_profiles_doc().get("retiredProfileIds", []):
+                    # Deletion keeps only the opaque ID. No deleted prompt or label is retained.
+                    profile_label = profile_id
+                else:
+                    raise _Refusal(400, "unknown profile")
             output = {
                 "id": "out-" + secrets.token_hex(4), "profile": profile_id,
                 "profileLabel": profile_label, "steering": clean_steering, "target": target_id,
@@ -1634,7 +1653,7 @@ def make_server(config: ScribeConfig, *,
                         kept = [p for p in custom if p.get("id") != parts[4]]
                         if len(kept) == len(custom):
                             raise _Refusal(404, "profile not found")
-                        store.save_custom_profiles(kept)
+                        store.save_custom_profiles(kept, deleted_id=parts[4])
                     return 204, None, ""
                 if len(parts) == 4 and path not in (PROFILES_PATH, TARGETS_PATH, PREVIEW_PATH):
                     store.delete(parts[3])
@@ -1741,7 +1760,7 @@ def make_server(config: ScribeConfig, *,
             def handle(path, parts, query):
                 if path == PROFILES_PATH:
                     fields = _profile_fields(self._json_body(), config.targets, partial=False)
-                    profile = {"id": "custom-" + secrets.token_hex(3), "description": "", "target": None, **fields}
+                    profile = {"id": "custom-" + secrets.token_hex(16), "description": "", "target": None, **fields}
                     with store.lock:
                         custom = store.custom_profiles()
                         if len(custom) >= MAX_CUSTOM_PROFILES:

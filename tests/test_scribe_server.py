@@ -297,6 +297,23 @@ class ScribeServerTests(unittest.TestCase):
             _, _, stored = _request(port, "GET", path, headers=headers)
             self.assertEqual(stored["rawTranscript"], memo["rawTranscript"])
             self.assertEqual(len(stored["outputs"]), 1)
+            profiles = "/v1/memos/profiles"
+            js_headers = {**headers, "Content-Type": "application/json"}
+            status, _, created = _request(port, "POST", profiles, headers=js_headers,
+                                          body=json.dumps({"label": "Checklist", "prompt": "Only tasks."}).encode())
+            self.assertEqual(status, 200, created)
+            custom = created["profile"]["id"]
+            def save_as(profile, key):
+                return _request(port, "POST", path + "/live-draft",
+                                headers={**js_headers, "Idempotency-Key": key},
+                                body=json.dumps({**payload, "profile": profile}).encode())
+            self.assertEqual(save_as(custom, "active-profile")[2]["output"]["profileLabel"], "Checklist")
+            self.assertEqual(_request(port, "DELETE", profiles + "/" + custom, headers=headers)[0], 204)
+            self.assertEqual(save_as(custom, "earlier-recording")[2]["output"]["profileLabel"], custom)
+            self.assertEqual(save_as("custom-never-issued", "unknown-profile")[0], 400)
+            catalog = (config.data_dir / service._PROFILES_FILE).read_text()
+            self.assertNotIn("Checklist", catalog)
+            self.assertNotIn("Only tasks.", catalog)
             self.assertEqual(_request(port, "DELETE", path, headers=headers)[0], 204)
             self.assertFalse(list(config.data_dir.glob("*.wav")))
 
