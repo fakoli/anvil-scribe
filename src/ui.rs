@@ -293,6 +293,8 @@ pub struct AnvilScribeApp {
     // Settings view state & form inputs
     draft_conn_mode: ConnectionMode,
     auto_connect_on_launch: bool,
+    /// A connection attempt saved for retry but not yet confirmed by remote sync.
+    pending_server_url: Option<String>,
     server_url_input: Entity<TextInput>,
     server_auth_ref_input: Entity<TextInput>,
     keychain_panel_open: bool,
@@ -574,6 +576,7 @@ impl AnvilScribeApp {
             focus_handle: cx.focus_handle(),
             draft_conn_mode: workspace.settings.connection_mode,
             auto_connect_on_launch,
+            pending_server_url: None,
             workspace,
             remote_client: None,
             remote_session_gen: 0,
@@ -745,25 +748,12 @@ impl AnvilScribeApp {
         }
     }
 
-    fn snapshot_persisted_settings(&self, cx: &App) -> PersistedSettings {
-        let raw_url = self.server_url_input.read(cx).text().trim();
-        let server_url = if raw_url.is_empty() {
-            String::new()
-        } else if let Ok(parsed) = validate_server_url(raw_url) {
-            parsed.as_str().to_string()
-        } else {
-            self.workspace.settings.server_url.clone()
-        };
-
-        let raw_auth_ref = self.server_auth_ref_input.read(cx).text().trim();
-        let server_auth_ref = if raw_auth_ref.is_empty() {
-            String::new()
-        } else if let Ok(valid) = validate_credential_ref(raw_auth_ref) {
-            valid
-        } else {
-            self.workspace.settings.server_auth_ref.clone()
-        };
-
+    fn snapshot_persisted_settings(&self) -> PersistedSettings {
+        // Only Connect submits the form. Saving a Compose choice must never
+        // persist an unfinished edit to the URL or credential reference.
+        let server_url = self.pending_server_url.clone()
+            .unwrap_or_else(|| self.workspace.settings.server_url.clone());
+        let server_auth_ref = self.workspace.settings.server_auth_ref.clone();
         let builtin_default_targets: BTreeMap<String, String> = self
             .workspace
             .builtin_default_targets
@@ -813,8 +803,8 @@ impl AnvilScribeApp {
         snapshot
     }
 
-    fn persist_settings(&self, cx: &App) {
-        let snapshot = self.snapshot_persisted_settings(cx);
+    fn persist_settings(&self) {
+        let snapshot = self.snapshot_persisted_settings();
         let _ = settings_store::save_default(&snapshot);
     }
 
@@ -871,7 +861,7 @@ impl AnvilScribeApp {
         }
         self.theme_mode = mode;
         self.sync_theme_to_inputs(cx);
-        self.persist_settings(cx);
+        self.persist_settings();
         cx.notify();
     }
 
@@ -879,7 +869,7 @@ impl AnvilScribeApp {
         let clamped = next_index.min(TEXT_SCALES.len() - 1);
         self.scale_index = clamped;
         window.set_rem_size(px(16.0 * TEXT_SCALES[clamped]));
-        self.persist_settings(cx);
+        self.persist_settings();
         cx.notify();
     }
 
@@ -941,6 +931,14 @@ impl AnvilScribeApp {
 
     fn begin_remote_live_mic(&mut self, cx: &mut Context<Self>) {
         if self.workspace.workspace_locked() {
+            return;
+        }
+        if !self.workspace.selected_profile_is_available() {
+            self.workspace.status_notice = Some((
+                StatusTone::Warning,
+                RewriteBlocker::ProfileUnavailable.message().to_string(),
+            ));
+            cx.notify();
             return;
         }
         if self.workspace.selected_compose_target().is_none() {
@@ -1681,7 +1679,7 @@ impl AnvilScribeApp {
                             this.server_auth_ref_input
                                 .update(cx, |ti, cx| ti.set_text(valid_ref.clone(), cx));
                             let _ = this.workspace.set_server_auth_ref(&valid_ref);
-                            this.persist_settings(cx);
+                            this.persist_settings();
                         }
                         this.keychain_feedback = Some((
                             StatusTone::Success,
@@ -1823,7 +1821,8 @@ impl AnvilScribeApp {
 
         let normalized_url = validated_url.as_str().to_string();
         self.workspace.set_connection_connecting(normalized_url.clone());
-        self.persist_settings(cx);
+        self.pending_server_url = Some(normalized_url.clone());
+        self.persist_settings();
         self.draft_conn_mode = ConnectionMode::Scribe;
         cx.notify();
 
@@ -1902,7 +1901,8 @@ impl AnvilScribeApp {
                             memos,
                             unix_now_ms(),
                         );
-                        this.persist_settings(cx);
+                        this.pending_server_url = None;
+                        this.persist_settings();
                         this.sync_active_memo_to_inputs(cx);
                     }
                     Err(err) => {
@@ -2466,7 +2466,7 @@ impl AnvilScribeApp {
             .set_profile_default_target(profile_id, target_id.clone())
             .is_ok()
         {
-            self.persist_settings(cx);
+            self.persist_settings();
             if let Some((client, session_gen)) = self.active_remote_client() {
                 let pid = profile_id.to_string();
                 cx.spawn(async move |weak, cx| {
@@ -2493,30 +2493,40 @@ impl AnvilScribeApp {
     }
 
     fn delete_profile_with_sync(&mut self, profile_id: &str, cx: &mut Context<Self>) {
-        if self.workspace.delete_custom_profile(profile_id).is_ok() {
-            self.selected_profile_detail_id = "note".to_string();
-            self.persist_settings(cx);
-            if let Some((client, session_gen)) = self.active_remote_client() {
-                let pid = profile_id.to_string();
-                cx.spawn(async move |weak, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { client.delete_profile(&pid) })
-                        .await;
-                    if let Err(err) = res {
-                        let _ = weak.update(cx, |this, cx| {
-                            if this.remote_session_gen != session_gen {
-                                return;
-                            }
-                            this.workspace.last_error = Some(err.user_message().to_string());
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
+        let Some((client, session_gen)) = self.active_remote_client() else {
+            if self.workspace.delete_custom_profile(profile_id).is_ok() {
+                self.selected_profile_detail_id = "note".to_string();
+                self.persist_settings();
             }
-        }
-        cx.notify();
+            cx.notify();
+            return;
+        };
+        let profile_id = profile_id.to_string();
+        let remote_profile_id = profile_id.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.delete_profile(&remote_profile_id) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.remote_session_gen != session_gen {
+                    return;
+                }
+                match res {
+                    Ok(()) => {
+                        if this.workspace.delete_custom_profile(&profile_id).is_ok() {
+                            this.selected_profile_detail_id = "note".to_string();
+                            this.persist_settings();
+                        }
+                    }
+                    Err(err) => {
+                        this.workspace.last_error = Some(err.user_message().to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn trigger_local_fixture_rewrite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2860,7 +2870,7 @@ impl AnvilScribeApp {
                                     if this.selected_profile_detail_id == local_id {
                                         this.selected_profile_detail_id = remote_prof.id;
                                     }
-                                    this.persist_settings(cx);
+                                    this.persist_settings();
                                 }
                                 Err(err) => {
                                     this.workspace.last_error =
@@ -2954,7 +2964,7 @@ impl AnvilScribeApp {
             self.adding_model = false;
             self.model_cred_ref_input
                 .update(cx, |i, cx| i.set_text("", cx));
-            self.persist_settings(cx);
+            self.persist_settings();
         }
         cx.notify();
     }
@@ -3628,6 +3638,7 @@ impl AnvilScribeApp {
                 Some(
                     RewriteBlocker::TranscriptTooLarge
                         | RewriteBlocker::SteeringTooLarge
+                        | RewriteBlocker::ProfileUnavailable
                         | RewriteBlocker::TargetUnavailable
                         | RewriteBlocker::MemoNotFound
                 )
@@ -4304,7 +4315,7 @@ impl AnvilScribeApp {
                                 this.workspace
                                     .select_profile(FREEFORM_PROFILE_ID, unix_now_ms());
                                 this.open_menu = OpenMenu::None;
-                                this.persist_settings(cx);
+                                this.persist_settings();
                                 cx.notify();
                             },
                             cx,
@@ -4321,7 +4332,7 @@ impl AnvilScribeApp {
                                 move |this, cx| {
                                     this.workspace.select_profile(&id, unix_now_ms());
                                     this.open_menu = OpenMenu::None;
-                                    this.persist_settings(cx);
+                                    this.persist_settings();
                                     cx.notify();
                                 },
                                 cx,
@@ -4340,7 +4351,7 @@ impl AnvilScribeApp {
                                     move |this, cx| {
                                         this.workspace.select_profile(&id, unix_now_ms());
                                         this.open_menu = OpenMenu::None;
-                                        this.persist_settings(cx);
+                                        this.persist_settings();
                                         cx.notify();
                                     },
                                     cx,
@@ -4456,7 +4467,7 @@ impl AnvilScribeApp {
                                 move |this, cx| {
                                     this.workspace.select_compose_target(&id);
                                     this.open_menu = OpenMenu::None;
-                                    this.persist_settings(cx);
+                                    this.persist_settings();
                                     cx.notify();
                                 },
                                 cx,
@@ -4476,7 +4487,7 @@ impl AnvilScribeApp {
                                     move |this, cx| {
                                         this.workspace.select_compose_target(&id);
                                         this.open_menu = OpenMenu::None;
-                                        this.persist_settings(cx);
+                                        this.persist_settings();
                                         cx.notify();
                                     },
                                     cx,
@@ -6246,7 +6257,7 @@ impl AnvilScribeApp {
                                 move |this, _, _, cx| {
                                     this.workspace.select_profile(&use_id, unix_now_ms());
                                     this.active_tab = WorkspaceTab::Compose;
-                                    this.persist_settings(cx);
+                                    this.persist_settings();
                                     cx.notify();
                                 },
                                 cx,
@@ -6298,7 +6309,7 @@ impl AnvilScribeApp {
                                                                 this.selected_profile_detail_id =
                                                                     remote_prof.id;
                                                             }
-                                                            this.persist_settings(cx);
+                                                            this.persist_settings();
                                                         }
                                                         Err(err) => {
                                                             this.workspace.last_error = Some(
@@ -7079,7 +7090,7 @@ impl AnvilScribeApp {
                 )
                 .child({
                     let has_valid_server_url =
-                        !self.snapshot_persisted_settings(cx).server_url.is_empty();
+                        !self.snapshot_persisted_settings().server_url.is_empty();
                     let auto_connect_on = self.auto_connect_on_launch && has_valid_server_url;
                     div()
                         .flex()
@@ -7125,9 +7136,9 @@ impl AnvilScribeApp {
                             !(has_valid_server_url || self.auto_connect_on_launch),
                             |this, _, _, cx| {
                                 this.auto_connect_on_launch = !this.auto_connect_on_launch;
-                                let clean = this.snapshot_persisted_settings(cx).sanitized();
+                                let clean = this.snapshot_persisted_settings().sanitized();
                                 this.auto_connect_on_launch = clean.auto_connect_on_launch;
-                                this.persist_settings(cx);
+                                this.persist_settings();
                                 cx.notify();
                             },
                             cx,
@@ -7410,7 +7421,7 @@ impl AnvilScribeApp {
                                 false,
                                 move |this, _, _, cx| {
                                     this.workspace.select_default_target(&use_id);
-                                    this.persist_settings(cx);
+                                    this.persist_settings();
                                     cx.notify();
                                 },
                                 cx,
@@ -7441,7 +7452,7 @@ impl AnvilScribeApp {
                                     false,
                                     move |this, _, _, cx| {
                                         if this.workspace.delete_custom_target(&del_id).is_ok() {
-                                            this.persist_settings(cx);
+                                            this.persist_settings();
                                         }
                                         cx.notify();
                                     },
@@ -7755,7 +7766,7 @@ impl AnvilScribeApp {
                             false,
                             |this, _, _, cx| {
                                 this.ruled_paper = true;
-                                this.persist_settings(cx);
+                                this.persist_settings();
                                 cx.notify();
                             },
                             cx,
@@ -7774,7 +7785,7 @@ impl AnvilScribeApp {
                             false,
                             |this, _, _, cx| {
                                 this.ruled_paper = false;
-                                this.persist_settings(cx);
+                                this.persist_settings();
                                 cx.notify();
                             },
                             cx,

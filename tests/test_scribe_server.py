@@ -338,6 +338,7 @@ class ScribeServerTests(unittest.TestCase):
         self.assertIn("Copy every other checklist line exactly and in order", task_list["prompt"])
         self.assertIn("Do not invent details.", task_list["prompt"])
         self.assertIn("Keep existing checkboxes as they are", task_list["prompt"])
+        self.assertIn("Output the updated checklist exactly once", task_list["prompt"])
 
     def test_end_to_end_scribe_to_router_to_openai_upstreams_and_edge_cases(self):
         seen_upstream = []

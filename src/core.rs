@@ -332,7 +332,7 @@ pub fn builtin_profiles() -> Vec<ScribeProfile> {
             description: "Action items as a checklist.".into(),
             prompt: r#"Maintain a checklist of requests. Ignore explanations, background, completion status and comments. Never turn a statement about existing plans into a new task. Return only checklist lines, starting immediately with a checkbox. No heading or remarks. For new tasks use this format:
 - [ ] Action | Deadline
-Without a deadline use "- [ ] Action". Write concise actions in sentence case. Preserve facts, names, numbers and essential qualifiers exactly. Do not invent details. Keep dates identifying a document or event in the action. Move only the requested day and time for the task itself to the deadline field. Never repeat a deadline in the action. Ignore non-checklist lines in the current draft. Correct only the requested items. Copy every other checklist line exactly and in order. Keep existing checkboxes as they are, even if already checked. If nothing changed, return the checklist lines verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field."#.to_string(),
+Without a deadline use "- [ ] Action". Write concise actions in sentence case. Preserve facts, names, numbers and essential qualifiers exactly. Do not invent details. Keep dates identifying a document or event in the action. Move only the requested day and time for the task itself to the deadline field. Never repeat a deadline in the action. Ignore non-checklist lines in the current draft. Correct only the requested items. Copy every other checklist line exactly and in order. Keep existing checkboxes as they are, even if already checked. If nothing changed, return the checklist lines verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field. Output the updated checklist exactly once. Never include the input labels or the spoken instructions."#.to_string(),
             builtin: true,
             default_target: None,
         },
@@ -686,6 +686,7 @@ pub enum RewriteBlocker {
     EmptyTranscript,
     TranscriptTooLarge,
     SteeringTooLarge,
+    ProfileUnavailable,
     TargetUnavailable,
     MemoNotFound,
 }
@@ -706,6 +707,9 @@ impl RewriteBlocker {
             Self::SteeringTooLarge => {
                 "Steering is over this route\u{2019}s size limit. Shorten it to rewrite."
             }
+            Self::ProfileUnavailable => {
+                "The selected profile is unavailable. Choose a profile before rewriting."
+            }
             Self::TargetUnavailable => {
                 "The selected model is unavailable. Choose a model before rewriting."
             }
@@ -719,6 +723,7 @@ impl RewriteBlocker {
             Self::UnresolvedOutcome
                 | Self::TranscriptTooLarge
                 | Self::SteeringTooLarge
+                | Self::ProfileUnavailable
                 | Self::TargetUnavailable
                 | Self::MemoNotFound
         )
@@ -1055,24 +1060,21 @@ impl WorkspaceState {
             }
         }
 
-        if switched_server || !profiles.is_empty() {
-            let mut next_custom = Vec::new();
-            for p in profiles {
-                if is_builtin_profile_id(&p.id) {
-                    if let Some(tid) = p.default_target {
-                        self.builtin_default_targets.insert(p.id, tid);
-                    } else {
-                        self.builtin_default_targets.remove(&p.id);
-                    }
-                } else {
-                    next_custom.push(ScribeProfile {
-                        builtin: false,
-                        ..p
-                    });
+        self.builtin_default_targets.clear();
+        let mut next_custom = Vec::new();
+        for p in profiles {
+            if is_builtin_profile_id(&p.id) {
+                if let Some(tid) = p.default_target {
+                    self.builtin_default_targets.insert(p.id, tid);
                 }
+            } else {
+                next_custom.push(ScribeProfile {
+                    builtin: false,
+                    ..p
+                });
             }
-            self.custom_profiles = next_custom;
         }
+        self.custom_profiles = next_custom;
 
         // Sync must not replace an empty Compose draft with the newest item in History.
         let active = self.active_memo();
@@ -1241,6 +1243,11 @@ impl WorkspaceState {
             return None;
         }
         self.all_profiles().into_iter().find(|p| p.id == profile_id)
+    }
+
+    pub fn selected_profile_is_available(&self) -> bool {
+        let profile_id = &self.active_memo().selected_profile_id;
+        profile_id == FREEFORM_PROFILE_ID || self.find_profile(profile_id).is_some()
     }
 
     pub fn find_target(&self, target_id: &str) -> Option<ModelTarget> {
@@ -1423,6 +1430,9 @@ impl WorkspaceState {
         }
         if self.unresolved_jobs.contains_key(&memo.id) {
             return Some(RewriteBlocker::UnresolvedOutcome);
+        }
+        if profile_id != FREEFORM_PROFILE_ID && self.find_profile(profile_id).is_none() {
+            return Some(RewriteBlocker::ProfileUnavailable);
         }
         if memo.transcript.trim().is_empty() {
             return Some(RewriteBlocker::EmptyTranscript);
@@ -2663,8 +2673,11 @@ impl WorkspaceState {
             return Ok(());
         }
         if self.settings.default_target_id == target_id {
-            self.settings.default_target_id = self.remote_targets.first()
-                .map(|target| target.id.clone())
+            self.settings.default_target_id = self
+                .all_targets()
+                .into_iter()
+                .next()
+                .map(|target| target.id)
                 .unwrap_or_else(|| DEFAULT_TARGET_ID.to_string());
             self.settings.default_target_is_explicit = false;
         }
@@ -2676,8 +2689,8 @@ impl WorkspaceState {
             }
         }
         if self.compose_target_id == target_id {
-            let active_profile_id = self.active_memo().selected_profile_id.clone();
-            self.compose_target_id = self.preferred_target_id_for_profile(&active_profile_id);
+            let active_profile_id = &self.active_memo().selected_profile_id;
+            self.compose_target_id = self.preferred_target_id_for_profile(active_profile_id);
         }
         self.last_error = None;
         Ok(())
@@ -2735,7 +2748,7 @@ mod tests {
         assert!(task_list.prompt.contains("\n- [ ] Action | Deadline\n"));
         assert!(task_list.prompt.contains("Do not invent details."));
         assert!(task_list.prompt.contains("Keep existing checkboxes as they are"));
-        assert!(task_list.prompt.ends_with("Capitalize the first word in each field."));
+        assert!(task_list.prompt.ends_with("Never include the input labels or the spoken instructions."));
     }
 
     #[test]
@@ -3195,6 +3208,91 @@ mod tests {
         assert!(ws.selected_compose_target().is_some());
         ws.new_memo(102);
         assert_eq!(ws.compose_target_id, "remote-default");
+    }
+
+    #[test]
+    fn deleting_one_of_two_custom_targets_uses_the_remaining_target() {
+        let mut ws = WorkspaceState::new(100);
+        ws.apply_remote_sync(
+            "https://scribe.example.test".to_string(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            101,
+        );
+        let first = ws
+            .add_custom_target(TargetInput {
+                label: "First".to_string(),
+                detail: String::new(),
+                model: "first-model".to_string(),
+                endpoint_url: "https://first.example.test/v1".to_string(),
+                credential_ref: String::new(),
+            })
+            .unwrap();
+        let second = ws
+            .add_custom_target(TargetInput {
+                label: "Second".to_string(),
+                detail: String::new(),
+                model: "second-model".to_string(),
+                endpoint_url: "https://second.example.test/v1".to_string(),
+                credential_ref: String::new(),
+            })
+            .unwrap();
+        ws.select_default_target(&first.id);
+        ws.select_compose_target(&first.id);
+        ws.delete_custom_target(&first.id).unwrap();
+
+        assert_eq!(ws.settings.default_target_id, second.id);
+        assert_eq!(ws.compose_target_id, second.id);
+        assert!(ws.selected_compose_target().is_some());
+    }
+
+    #[test]
+    fn empty_same_server_profile_catalog_retires_all_profile_metadata() {
+        let mut ws = WorkspaceState::new(100);
+        let mut remote_memo = MemoRecord::empty("remote-memo".to_string(), 100, MemoOrigin::DesktopTyped);
+        remote_memo.remote_id = Some("remote-memo".to_string());
+        remote_memo.transcript = "Draft".to_string();
+        ws.apply_remote_sync(
+            "https://scribe.example.test".to_string(),
+            builtin_targets(),
+            vec![
+                ScribeProfile {
+                    id: "email".to_string(),
+                    label: "Email".to_string(),
+                    description: String::new(),
+                    prompt: String::new(),
+                    builtin: true,
+                    default_target: Some("primary".to_string()),
+                },
+                ScribeProfile {
+                    id: "remote-profile".to_string(),
+                    label: "Remote profile".to_string(),
+                    description: String::new(),
+                    prompt: String::new(),
+                    builtin: false,
+                    default_target: None,
+                },
+            ],
+            vec![remote_memo.clone()],
+            101,
+        );
+        assert!(ws.find_profile("remote-profile").is_some());
+        assert_eq!(ws.builtin_default_targets.get("email").map(String::as_str), Some("primary"));
+        ws.select_memo("remote-memo");
+        ws.select_profile("remote-profile", 101);
+
+        ws.apply_remote_sync(
+            "https://scribe.example.test".to_string(),
+            builtin_targets(),
+            Vec::new(),
+            vec![remote_memo],
+            102,
+        );
+        assert!(ws.find_profile("remote-profile").is_none());
+        assert!(ws.builtin_default_targets.is_empty());
+        assert_eq!(ws.active_memo().selected_profile_id, "remote-profile");
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::ProfileUnavailable));
     }
 
     #[test]
