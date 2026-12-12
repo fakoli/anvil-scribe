@@ -837,17 +837,19 @@ async function runRewrite(memo = currentMemo, profileId = selectedProfile, targe
   if (!memo || !profileId || !isConfigured() || state !== 'idle') return;
   const gen = configGeneration;
   const profile = profiles.find((p) => p.id === profileId);
+  const retry = studio && replaceIndex >= 0 ? notebookEntries[replaceIndex] : null;
   const payload = { profile: profileId, target: targetId };
   if (studio) {
-    const settings = replaceIndex >= 0 ? notebookEntries[replaceIndex] : null;
-    payload.steering = settings?.steering ?? (profileId === 'freeform' ? $('browser-prompt').value.trim() : '');
-    payload.expectedRevision = memo.transcriptRevision;
+    payload.steering = retry?.steering ?? (profileId === 'freeform' ? $('browser-prompt').value.trim() : '');
+    payload.expectedRevision = retry?.expectedRevision ?? memo.transcriptRevision;
     setState('uploading', 'Rewriting…');
   }
   const pendingEntry = {
     profile: profileId,
     profileLabel: profile?.label || profileId,
     steering: payload.steering,
+    expectedRevision: payload.expectedRevision,
+    idempotencyKey: studio ? (retry?.idempotencyKey ?? crypto.randomUUID()) : undefined,
     target: targetId,
     text: 'Rewriting on your server…',
     state: 'pending',
@@ -867,9 +869,13 @@ async function runRewrite(memo = currentMemo, profileId = selectedProfile, targe
   try {
     const { output } = await api(`/v1/memos/${encodeURIComponent(memo.id)}/process`, {
       method: 'POST', json: payload, timeoutMs: PROCESS_TIMEOUT_MS, controller,
-      headers: studio ? { 'Idempotency-Key': crypto.randomUUID() } : {},
+      headers: studio ? { 'Idempotency-Key': pendingEntry.idempotencyKey } : {},
     });
     if (closed || gen !== configGeneration) return;
+    if (studio && (typeof output?.id !== 'string' || !output.id || typeof output.text !== 'string'
+      || !output.text.trim() || output.profile !== profileId || output.target !== targetId)) {
+      throw new Error('Scribe did not confirm the requested rewrite.');
+    }
     memo.outputs.push(output);
     const idx = notebookEntries.indexOf(pendingEntry);
     if (currentMemo?.id === memo.id && idx >= 0) {
@@ -1093,6 +1099,16 @@ function clearServerLists() {
   updateTabCounts();
 }
 
+function validateCatalog(profileList, targetList) {
+  const named = item => typeof item?.id === 'string' && item.id.trim()
+    && typeof item.label === 'string' && item.label.trim();
+  if (!Array.isArray(targetList) || !targetList.every(named)
+    || !Array.isArray(profileList) || !profileList.every(profile => named(profile)
+      && typeof profile.prompt === 'string' && (profile.target == null || typeof profile.target === 'string'))) {
+    throw new Error('Scribe returned invalid profiles or model targets.');
+  }
+}
+
 // Returns 'scribe' | 'basic' | 'error' | 'stale'
 async function loadProfiles(gen = configGeneration) {
   loadProfilesAbort?.abort('superseded');
@@ -1111,14 +1127,15 @@ async function loadProfiles(gen = configGeneration) {
       api('/v1/memos/targets', { timeoutMs: 6000, controller }),
     ]);
     if (closed || gen !== configGeneration) return 'stale';
+    validateCatalog(p?.profiles, t?.targets);
     const previousProfile = studio && profiles.find(profile => profile.id === selectedProfile);
     const refreshed = previousProfile && p?.profiles?.find(profile => profile.id === selectedProfile);
     if (refreshed && $('browser-prompt').value === previousProfile.prompt) {
       $('browser-prompt').value = refreshed.prompt;
       if (refreshed.target && previousProfile.target !== refreshed.target) $('target').value = refreshed.target;
     }
-    profiles = p?.profiles || [];
-    targets = t?.targets || [];
+    profiles = p.profiles;
+    targets = t.targets;
     scribeServer = profiles.length > 0 && targets.length > 0;
     status = scribeServer ? 'scribe' : 'basic';
     if (!(studio && selectedProfile === 'freeform') && !profiles.some((prof) => prof.id === selectedProfile)) selectedProfile = null;
@@ -1249,8 +1266,9 @@ async function testConnection() {
       api('/v1/memos/profiles', { timeoutMs: 8000, baseUrl: parsed.config.serverUrl, token: parsed.key }),
       api('/v1/memos/targets', { timeoutMs: 8000, baseUrl: parsed.config.serverUrl, token: parsed.key }),
     ]);
-    const pCount = (p?.profiles || []).length;
-    const tCount = (t?.targets || []).length;
+    validateCatalog(p?.profiles, t?.targets);
+    const pCount = p.profiles.length;
+    const tCount = t.targets.length;
     setCfgFeedback(`Connected (${pCount} profile${pCount === 1 ? '' : 's'}, ${tCount} model target${tCount === 1 ? '' : 's'}).`, 'ok');
   } catch (error) {
     setCfgFeedback(`Connection failed: ${error.message}`, 'bad');
@@ -1533,6 +1551,8 @@ async function startDictation() {
     setState('recording', 'Listening…');
     $('browser-level').title = session.label;
     startClock();
+    // The browser can end the track before the startup promise resolves.
+    if (session.ended) await finishDictation();
   } catch (error) {
     setState('idle', `Cannot start recording. ${error.message}`, 'error');
   }
@@ -1548,7 +1568,8 @@ async function finishDictation(retry = false) {
     dictation = null;
     $('browser-download').hidden = true;
     if (memo) loadIntoComposeView(memo);
-    setState('idle', !memo ? 'No audio captured.' : draft ? 'Saved to Scribe.' : 'Audio saved without a draft.');
+    const result = draft ? 'Saved to Scribe.' : 'Audio saved without a draft.';
+    setState('idle', !memo ? 'No audio captured.' : memo.transcript == null ? NO_TRANSCRIPT : result);
     if (memo) void loadHistory();
   } catch (error) {
     $('browser-download').hidden = false;
@@ -1598,12 +1619,13 @@ async function importStudioAudio(file) {
     const form = new FormData();
     form.append('audio', file, wav ? 'import.wav' : 'import.ogg');
     form.append('origin', 'web');
-    const memo = await api('/v1/memos', { method: 'POST', body: form, timeoutMs: UPLOAD_TIMEOUT_MS });
+    const { uploadAudioMemo } = await import('./browser-capture.js');
+    const memo = await uploadAudioMemo(api, form, UPLOAD_TIMEOUT_MS);
     loadIntoComposeView(memo);
-    setState('idle', 'Audio imported');
+    setState('idle', memo.transcript == null ? NO_TRANSCRIPT : 'Audio imported');
     void loadHistory();
   } catch (error) {
-    setState('idle', `Import failed. ${error.message}`, 'error');
+    setState('idle', `Import incomplete. ${error.message} Check History before retrying.`, 'error');
   }
 }
 
@@ -1668,7 +1690,6 @@ async function startStudio() {
   $('profile-chips').hidden = true;
   $('browser-draft-text').textContent = '';
   $('browser-draft-text').setAttribute('aria-live', 'polite');
-  $('browser-draft-text').setAttribute('aria-label', 'Live draft');
   const saved = await storageGet(CONFIG_STORAGE_KEY);
   if (['dark', 'light'].includes(saved?.theme)) theme = saved.theme;
   const provision = await fetch('./config.json', { cache: 'no-store', credentials: 'omit', redirect: 'error' });
@@ -2006,7 +2027,6 @@ window.addEventListener('pagehide', () => {
   if (deviceSubId && gm?.device?.unsubscribeEvents) {
     void gm.device.unsubscribeEvents(deviceSubId).catch(() => {});
   }
-  if (dictation) void dictation.cancel();
   gm?.close();
 });
 void start();

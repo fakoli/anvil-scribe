@@ -375,7 +375,7 @@ html.studio {
   html.studio :is(.btn-primary, .record):enabled:hover { filter: brightness(1.09); }
 }
 @media (prefers-reduced-motion: no-preference) {
-  html.studio :is(.btn-ghost, .icon-btn, .btn-primary, .record) { transition: transform 150ms ease-out, background-color 120ms; }
+  html.studio :is(.btn-ghost, .icon-btn, .btn-primary, .record) { transition: transform 150ms ease-out; }
   html.studio button:enabled:active { transform: scale(.96); }
 }
 @media (prefers-reduced-motion: reduce) {

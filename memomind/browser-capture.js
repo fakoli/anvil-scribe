@@ -55,6 +55,24 @@ function isRetryable(error) {
   return error?.status === 503 || error?.status === 504 || !Number.isInteger(error?.status);
 }
 
+// A busy or failed transcription can still leave a durable recording on the server.
+export async function uploadAudioMemo(api, form, timeoutMs) {
+  let memo;
+  try {
+    memo = await api('/v1/memos', { method: 'POST', body: form, timeoutMs });
+  } catch (error) {
+    const id = error?.data?.id;
+    if (![502, 503].includes(error.status) || typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) throw error;
+    memo = await api(`/v1/memos/${encodeURIComponent(id)}`, { timeoutMs: 30_000 });
+    if (memo?.id !== id) throw browserError('Recording could not be confirmed. Check History.');
+  }
+  if (typeof memo?.id !== 'string' || !memo.id || !Number.isInteger(memo.transcriptRevision)
+    || (memo.transcript !== null && typeof memo.transcript !== 'string')) {
+    throw browserError('Unexpected upload response. Check History before uploading again.');
+  }
+  return memo;
+}
+
 export async function listMicrophones() {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw browserError('This browser cannot record from a microphone.');
@@ -282,13 +300,7 @@ export async function createBrowserDictation({
           upload.append('audio', wavBlob(session.full), 'recording.wav');
           upload.append('durationMs', String(Math.round(session.sampleCount * 1000 / SAMPLE_RATE)));
           upload.append('origin', 'web');
-          try {
-            session.memo = await api('/v1/memos', { method: 'POST', body: upload, timeoutMs: 100_000 });
-          } catch (error) {
-            const memoId = typeof error?.data?.id === 'string' ? error.data.id : '';
-            if (!memoId || memoId.includes('/') || memoId.includes('\\')) throw error;
-            session.memo = await api(`/v1/memos/${encodeURIComponent(memoId)}`, { timeoutMs: 30_000 });
-          }
+          session.memo = await uploadAudioMemo(api, upload, 100_000);
         }
         if (!session.draft.trim()) {
           const memo = await api(`/v1/memos/${encodeURIComponent(session.memo.id)}`, { timeoutMs: 30_000 });
@@ -326,6 +338,7 @@ export async function createBrowserDictation({
 
     return {
       label,
+      get ended() { return session.endedNotified || session.stream.getAudioTracks()[0].readyState === 'ended'; },
       stop: async () => {
         await stopCapture();
         return finishSave();

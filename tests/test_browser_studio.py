@@ -14,6 +14,8 @@ import json
 import math
 import pathlib
 import re
+import secrets
+import sys
 import socketserver
 import tempfile
 import threading
@@ -250,6 +252,131 @@ class BrowserStudioTest(unittest.TestCase):
         self.assertTrue(self.server.save_keys[0])
         self.assertEqual(self.server.save_keys[0], self.server.save_keys[1])
         self.assertEqual(page.inner_text("#status"), "Saved to Scribe.")
+
+    def test_rewrite_after_lost_response_and_studio_crud(self) -> None:
+        """Use the bundled backend so the browser cannot define its own save contract."""
+        from playwright.sync_api import expect
+
+        sys.path.insert(0, str(REPO_ROOT / "server"))
+        try:
+            from anvil_scribe_server import service
+        finally:
+            sys.path.pop(0)
+
+        rewrites = []
+        def rewrite(prompt, alias, transcript):
+            rewrites.append(transcript)
+            return f"- [ ] {transcript}", alias
+
+        session = secrets.token_hex()
+        config = service.ScribeConfig(
+            router_url="http://127.0.0.1:8000", router_key=session, client_token=session,
+            allowed_logins=frozenset(), data_dir=pathlib.Path(self.temporary.name) / "data",
+            listen_port=0, targets={"fast": service.Target(label="Fast", model="fast", default=True)},
+        )
+        server = service.make_server(config, transcribe=lambda _: "Buy apples.", rewrite=rewrite)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        page = self.page
+        page.route("**/config.json", lambda route: route.fulfill(json={"endpoint": endpoint, "profile": "email"}))
+        keys = []
+
+        def send_to_fixture(route):
+            headers = {**route.request.headers, "Authorization": f"Bearer {session}"}
+            if route.request.url.endswith("/process"):
+                keys.append(route.request.headers["idempotency-key"])
+                if len(keys) == 1:
+                    response = route.fetch(headers=headers)
+                    self.assertTrue(response.ok)
+                    return route.abort("connectionreset")
+            return route.continue_(headers=headers)
+
+        page.route(endpoint + "/v1/**", send_to_fixture)
+        page.reload()
+        page.wait_for_selector("#record:enabled")
+        page.click("#tab-profiles")
+        page.click("#new-profile")
+        page.fill("#f-label", "Errands")
+        page.fill("#f-prompt", "Create a checklist.")
+        page.select_option("#f-target", "fast")
+        page.click("#f-save")
+        profile = page.locator("#profile-list button").filter(has_text="Errands")
+        profile.click()
+        page.fill("#f-prompt", "Create a short checklist.")
+        page.click("#f-save")
+        page.wait_for_selector("#profile-form[hidden]", state="attached")
+        page.click("#tab-compose")
+        page.select_option("#browser-profile", label="Errands")
+        expect(page.locator("#browser-prompt")).to_have_value("Create a short checklist.")
+        page.fill("#browser-transcript", "Buy milk.")
+        page.click("#browser-save-text")
+        page.wait_for_selector("#record:enabled")
+        page.fill("#browser-transcript", "Buy oat milk.")
+        page.click("#run")
+        page.wait_for_selector('#notebook-sheet[data-state="failed"]')
+        page.click("#nb-rerun")
+        expect(page.locator("#nb-text")).to_have_text("- [ ] Buy oat milk.")
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(rewrites, ["Buy oat milk."])
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.click("#browser-delete-output")
+        page.wait_for_selector("#browser-draft")
+        page.click("#tab-history")
+        page.locator("#history summary").first.click()
+        page.get_by_role("button", name="Open in Compose").click()
+        expect(page.locator("#browser-transcript")).to_have_value("Buy oat milk.")
+        page.click("#new-memo")
+        with page.expect_file_chooser() as chooser:
+            page.click("#browser-import")
+        chooser.value.set_files(self.audio_file)
+        expect(page.locator("#browser-transcript")).to_have_value("Buy apples.")
+        page.click("#tab-profiles")
+        profile.click()
+        page.click("#f-delete")
+        page.click("#f-delete")
+        expect(profile).to_have_count(0)
+
+    def test_saved_import_and_malformed_replies(self) -> None:
+        from playwright.sync_api import expect
+
+        page = self.page
+        memo = {"id": "import-1", "transcript": None, "transcriptRevision": 1, "outputs": []}
+        self.server.memos[memo["id"]] = memo
+        page.route("**/v1/memos", lambda route: route.fulfill(status=503, json={"id": memo["id"], "error": "busy"}))
+        with page.expect_file_chooser() as chooser:
+            page.click("#browser-import")
+        chooser.value.set_files(self.audio_file)
+        expect(page.locator("#status")).to_contain_text("audio is kept")
+        page.fill("#browser-transcript", "Buy milk.")
+        updated = {**memo, "transcript": "Buy milk.", "transcriptRevision": 2}
+        page.route("**/v1/memos/import-1/transcript", lambda route: route.fulfill(json=updated))
+        page.route("**/v1/memos/import-1/process", lambda route: route.fulfill(json={"output": None}))
+        page.click("#run")
+        page.wait_for_selector('#notebook-sheet[data-state="failed"]')
+        expect(page.locator("#status")).to_have_text("Rewrite failed")
+        page.route("**/v1/memos/targets", lambda route: route.fulfill(json={"targets": "bad"}))
+        page.click("#browser-sync")
+        page.wait_for_selector("#setup-banner")
+        self.assertTrue(page.is_enabled("#btn-settings"))
+        page.unroute("**/v1/memos/targets")
+        page.click("#btn-open-setup")
+        page.click("#cfg-save")
+        page.wait_for_selector("#record:enabled")
+
+    def test_ended_microphone_during_startup(self) -> None:
+        page = self.page
+        page.add_init_script("""window.MediaStreamTrackProcessor = class {
+            readable = new ReadableStream({start(controller) { controller.close(); }});
+        };""")
+        page.reload()
+        page.wait_for_selector("#record:enabled")
+        page.click("#record")
+        page.get_by_text("No audio captured.", exact=True).wait_for()
+        self.assertTrue(page.is_enabled("#record"))
+        self.assertEqual(self.server.upload_count, 0)
 
     def test_tabs_profiles_history_and_settings(self) -> None:
         page = self.page
