@@ -127,7 +127,10 @@ class BrowserStudioServer(ThreadedHTTPServer):
                         parent.fail_next_save = False
                         return self.send_json(503, {"error": "Busy"})
                     profile = request["profile"]
-                    memo["outputs"] = [{"id": "output-1", "profile": profile, "profileLabel": "Task list" if profile == parent.profile["id"] else "Freeform", "target": request["target"], "text": request["draft"], "ms": 12, "steering": request["steering"]}]
+                    memo["outputs"] = [{"id": "output-1", "profile": profile, "profileLabel": "Task list" if profile == parent.profile["id"] else "Freeform", "target": request["target"], "text": request["draft"], "ms": 12, "steering": request["steering"],
+                                        "idempotencyKey": self.headers.get("Idempotency-Key"),
+                                        "clientRevision": request["clientRevision"],
+                                        "transcriptRevision": request["expectedRevision"]}]
                     return self.send_json(200, {"output": memo["outputs"][0]})
                 return self.send_json(404, {"error": "not found"})
 
@@ -266,6 +269,8 @@ class BrowserStudioTest(unittest.TestCase):
         rewrites = []
         def rewrite(prompt, alias, transcript):
             rewrites.append(transcript)
+            if len(rewrites) == 2:
+                raise TimeoutError("Synthetic terminal failure")
             return f"- [ ] {transcript}", alias
 
         session = secrets.token_hex()
@@ -321,6 +326,19 @@ class BrowserStudioTest(unittest.TestCase):
         self.assertEqual(len(keys), 2)
         self.assertEqual(keys[0], keys[1])
         self.assertEqual(rewrites, ["Buy oat milk."])
+        # A confirmed failed job must get a fresh key. A successful Re-run also
+        # starts a distinct operation, leaving the previous page in place.
+        page.click("#nb-rerun")
+        page.wait_for_selector('#notebook-sheet[data-state="failed"]')
+        page.click("#nb-rerun")
+        page.wait_for_selector('#notebook-sheet[data-state="ready"]')
+        self.assertEqual(len(keys), 4)
+        self.assertEqual(len(set(keys)), 3)
+        self.assertEqual(rewrites, ["Buy oat milk."] * 3)
+        expect(page.locator("#notebook-tabs button")).to_have_count(2)
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.click("#browser-delete-output")
+        expect(page.locator("#notebook-tabs button")).to_have_count(1)
         page.once("dialog", lambda dialog: dialog.accept())
         page.click("#browser-delete-output")
         page.wait_for_selector("#browser-draft")
@@ -365,6 +383,38 @@ class BrowserStudioTest(unittest.TestCase):
         page.click("#btn-open-setup")
         page.click("#cfg-save")
         page.wait_for_selector("#record:enabled")
+
+    def test_mismatched_rewrite_receipts_and_invalid_memo(self) -> None:
+        page = self.page
+        memo = {"id": "new", "transcript": "Buy milk.", "transcriptRevision": 1, "outputs": []}
+        page.route("**/v1/memos", lambda route: route.fulfill(json=memo))
+        page.fill("#browser-transcript", memo["transcript"])
+        page.click("#browser-save-text")
+        page.wait_for_selector("#record:enabled")
+        for wrong_field, value in (("idempotencyKey", "other-job"), ("transcriptRevision", 2)):
+            def mismatch(route):
+                output = {
+                    "id": "page", "text": "Incorrect", "profile": "task-list", "target": "fast",
+                    "idempotencyKey": route.request.headers["idempotency-key"], "transcriptRevision": 1,
+                    wrong_field: value,
+                }
+                route.fulfill(json={"output": output})
+            page.route("**/v1/memos/new/process", mismatch)
+            with page.expect_response("**/v1/memos/new/process"):
+                page.click("#run")
+            page.wait_for_selector('#notebook-sheet[data-state="failed"]')
+            self.assertNotIn("Incorrect", page.inner_text("#nb-text"))
+            page.unroute("**/v1/memos/new/process")
+        page.click("#new-memo")
+        memo["outputs"] = {}
+        page.click("#record")
+        page.wait_for_selector("#browser-draft-copy", timeout=15_000)
+        page.click("#record")
+        page.wait_for_selector("#browser-download:enabled")
+        with page.expect_download() as recovery:
+            page.click("#browser-download")
+        self.assertGreater(recovery.value.path().stat().st_size, 44)
+        self.assertFalse(self.errors, self.errors)
 
     def test_ended_microphone_during_startup(self) -> None:
         page = self.page

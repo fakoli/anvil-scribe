@@ -24,6 +24,7 @@ const studio = new URLSearchParams(location.search).get('studio') === '1';
 document.documentElement.classList.toggle('studio', studio);
 let gm, opusRecordingToOgg;
 let dictation = null;
+let studioAudio;
 let provisionedProfile = null;
 let provisionedUrl = '';
 let theme = 'system';
@@ -729,6 +730,7 @@ function renderNotebook({ preserveFocus = false } = {}) {
 }
 
 function loadIntoComposeView(memo, restoreSelection = true) {
+  if (studio) studioAudio.validateMemo(memo);
   currentMemo = memo;
   memo.outputs ??= [];
   if (studio) {
@@ -867,13 +869,31 @@ async function runRewrite(memo = currentMemo, profileId = selectedProfile, targe
   const controller = new AbortController();
   rewriteAbort = controller;
   try {
-    const { output } = await api(`/v1/memos/${encodeURIComponent(memo.id)}/process`, {
+    const path = `/v1/memos/${encodeURIComponent(memo.id)}`;
+    if (retry?.idempotencyKey) {
+      // A lost reply may hide a committed output. Only a confirmed failed job
+      // may start new model work on this page.
+      const job = await api(`${path}/jobs/${encodeURIComponent(retry.idempotencyKey)}`, { controller });
+      if (job?.memoId !== memo.id || job.idempotencyKey !== retry.idempotencyKey
+        || !['failed', 'pending', 'succeeded', 'not_found'].includes(job.status)) {
+        throw new Error('Cannot confirm the previous rewrite. Check History.');
+      }
+      if (job.status === 'pending') throw new Error('The previous rewrite is still running.');
+      if (job.status === 'failed') {
+        if (job.profile !== profileId || job.target !== targetId || job.transcriptRevision !== payload.expectedRevision) {
+          throw new Error('The failed job does not match this page.');
+        }
+        pendingEntry.idempotencyKey = crypto.randomUUID();
+      }
+    }
+    const { output } = await api(`${path}/process`, {
       method: 'POST', json: payload, timeoutMs: PROCESS_TIMEOUT_MS, controller,
       headers: studio ? { 'Idempotency-Key': pendingEntry.idempotencyKey } : {},
     });
     if (closed || gen !== configGeneration) return;
     if (studio && (typeof output?.id !== 'string' || !output.id || typeof output.text !== 'string'
-      || !output.text.trim() || output.profile !== profileId || output.target !== targetId)) {
+      || !output.text.trim() || output.profile !== profileId || output.target !== targetId
+      || output.idempotencyKey !== pendingEntry.idempotencyKey || output.transcriptRevision !== payload.expectedRevision)) {
       throw new Error('Scribe did not confirm the requested rewrite.');
     }
     memo.outputs.push(output);
@@ -918,6 +938,10 @@ async function loadHistory(gen = configGeneration) {
   try {
     const { memos } = await api('/v1/memos?limit=50', { controller });
     if (closed || gen !== configGeneration) return;
+    if (studio) {
+      if (!Array.isArray(memos)) throw new Error('Scribe returned an invalid history.');
+      for (const memo of memos) studioAudio.validateMemo(memo);
+    }
     renderHistory(memos || []);
   } catch (error) {
     if (closed || gen !== configGeneration || controller.signal.reason === 'superseded' || controller.signal.reason === 'reset') return;
@@ -1531,8 +1555,7 @@ async function startDictation() {
   if ($('record').disabled) return;
   setState('starting', 'Opening microphone…');
   try {
-    const { createBrowserDictation } = await import('./browser-capture.js');
-    const session = await createBrowserDictation({
+    const session = await studioAudio.createBrowserDictation({
       api, ...studioInstructions(), target: $('target').value, deviceId: $('browser-mic').value,
       onUpdate({ transcript, draft }) {
         setLive(transcript, 'streaming');
@@ -1565,9 +1588,9 @@ async function finishDictation(retry = false) {
   $('retry').hidden = true;
   try {
     const { memo, draft } = await (retry ? dictation.retry() : dictation.stop());
+    if (memo) loadIntoComposeView(memo);
     dictation = null;
     $('browser-download').hidden = true;
-    if (memo) loadIntoComposeView(memo);
     const result = draft ? 'Saved to Scribe.' : 'Audio saved without a draft.';
     setState('idle', !memo ? 'No audio captured.' : memo.transcript == null ? NO_TRANSCRIPT : result);
     if (memo) void loadHistory();
@@ -1589,6 +1612,7 @@ async function saveStudioText() {
         method: 'PATCH', json: { transcript, expectedRevision: currentMemo.transcriptRevision },
       })
       : await api('/v1/memos', { method: 'POST', json: { transcript, origin: 'web' } });
+    studioAudio.validateMemo(memo, currentMemo?.id ?? null);
     loadIntoComposeView(memo, false);
     setState('idle', 'Transcript saved');
     void loadHistory();
@@ -1615,12 +1639,13 @@ async function importStudioAudio(file) {
   try {
     const signature = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
     const wav = signature.startsWith('RIFF') && signature.endsWith('WAVE');
-    if (!wav && !signature.startsWith('OggS')) throw new Error('Unsupported audio file.');
+    if (!wav && !signature.startsWith('OggS')) {
+      return setState('idle', 'Unsupported audio file. Choose a WAV or Ogg file.', 'error');
+    }
     const form = new FormData();
     form.append('audio', file, wav ? 'import.wav' : 'import.ogg');
     form.append('origin', 'web');
-    const { uploadAudioMemo } = await import('./browser-capture.js');
-    const memo = await uploadAudioMemo(api, form, UPLOAD_TIMEOUT_MS);
+    const memo = await studioAudio.uploadAudioMemo(api, form, UPLOAD_TIMEOUT_MS);
     loadIntoComposeView(memo);
     setState('idle', memo.transcript == null ? NO_TRANSCRIPT : 'Audio imported');
     void loadHistory();
@@ -1686,6 +1711,7 @@ function arrangeStudio() {
 
 async function startStudio() {
   storageAvailable = true;
+  studioAudio = await import('./browser-capture.js');
   arrangeStudio();
   $('profile-chips').hidden = true;
   $('browser-draft-text').textContent = '';
@@ -1729,6 +1755,7 @@ async function startStudio() {
     setState('uploading', 'Deleting page…');
     try {
       const memo = await api(`/v1/memos/${encodeURIComponent(currentMemo.id)}/outputs/${encodeURIComponent(entry.id)}`, { method: 'DELETE' });
+      studioAudio.validateMemo(memo, currentMemo.id);
       loadIntoComposeView(memo, false);
       setState('idle', 'Page deleted.');
       void loadHistory();
@@ -1740,8 +1767,7 @@ async function startStudio() {
   $('browser-devices').onclick = async () => {
     setState('starting', 'Finding microphones…');
     try {
-      const { listMicrophones } = await import('./browser-capture.js');
-      const devices = await listMicrophones();
+      const devices = await studioAudio.listMicrophones();
       const mic = $('browser-mic');
       const previous = mic.value;
       mic.replaceChildren(new Option('System default', ''), ...devices.map(d => new Option(d.label, d.deviceId)));

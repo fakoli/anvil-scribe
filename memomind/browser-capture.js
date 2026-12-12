@@ -55,6 +55,20 @@ function isRetryable(error) {
   return error?.status === 503 || error?.status === 504 || !Number.isInteger(error?.status);
 }
 
+export function validateMemo(memo, expectedId = null) {
+  if (typeof memo?.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(memo.id)
+    || (expectedId !== null && expectedId !== memo.id)
+    || !Number.isInteger(memo.transcriptRevision) || memo.transcriptRevision < 1
+    || (memo.transcript !== null && typeof memo.transcript !== 'string')
+    || !Array.isArray(memo.outputs) || !memo.outputs.every(output =>
+      typeof output?.id === 'string' && !!output.id && typeof output.text === 'string'
+      && typeof output.profile === 'string' && typeof output.target === 'string'
+      && (output.steering == null || typeof output.steering === 'string'))) {
+    throw browserError('Scribe returned an invalid memo.');
+  }
+  return memo;
+}
+
 // A busy or failed transcription can still leave a durable recording on the server.
 export async function uploadAudioMemo(api, form, timeoutMs) {
   let memo;
@@ -64,13 +78,9 @@ export async function uploadAudioMemo(api, form, timeoutMs) {
     const id = error?.data?.id;
     if (![502, 503].includes(error.status) || typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) throw error;
     memo = await api(`/v1/memos/${encodeURIComponent(id)}`, { timeoutMs: 30_000 });
-    if (memo?.id !== id) throw browserError('Recording could not be confirmed. Check History.');
+    return validateMemo(memo, id);
   }
-  if (typeof memo?.id !== 'string' || !memo.id || !Number.isInteger(memo.transcriptRevision)
-    || (memo.transcript !== null && typeof memo.transcript !== 'string')) {
-    throw browserError('Unexpected upload response. Check History before uploading again.');
-  }
-  return memo;
+  return validateMemo(memo);
 }
 
 export async function listMicrophones() {
@@ -285,6 +295,11 @@ export async function createBrowserDictation({
       queuePending();
     }
 
+    async function readSavedMemo() {
+      const id = session.memo.id;
+      return validateMemo(await api(`/v1/memos/${encodeURIComponent(id)}`, { timeoutMs: 30_000 }), id);
+    }
+
     async function finishSave() {
       while (session.busy) await sleep(100);
       if (session.captureError) {
@@ -303,7 +318,7 @@ export async function createBrowserDictation({
           session.memo = await uploadAudioMemo(api, upload, 100_000);
         }
         if (!session.draft.trim()) {
-          const memo = await api(`/v1/memos/${encodeURIComponent(session.memo.id)}`, { timeoutMs: 30_000 });
+          const memo = await readSavedMemo();
           session.full = [];
           return { memo, draft: '' };
         }
@@ -321,9 +336,12 @@ export async function createBrowserDictation({
           },
           timeoutMs: 100_000,
         });
-        if (saved?.output?.text !== session.draft) throw browserError('Saved draft did not match the visible draft.');
-        const memo = await api(`/v1/memos/${encodeURIComponent(session.memo.id)}`, { timeoutMs: 30_000 });
-        if (!saved.output.id || !memo.outputs?.some(output => output.id === saved.output.id && output.text === session.draft)) {
+        const matchesDraft = output => output?.text === session.draft && output.profile === session.profile
+          && output.target === session.target && output.idempotencyKey === session.idempotencyKey
+          && output.transcriptRevision === expectedRevision && output.clientRevision === session.revision;
+        if (!matchesDraft(saved?.output)) throw browserError('Saved draft did not match the visible draft.');
+        const memo = await readSavedMemo();
+        if (!memo.outputs.some(output => output.id === saved.output.id && matchesDraft(output))) {
           throw browserError('Cannot verify the saved draft in History.');
         }
         session.full = [];
