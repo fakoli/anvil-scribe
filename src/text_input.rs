@@ -89,6 +89,7 @@ pub struct TextInput {
     last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    read_only: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -138,6 +139,7 @@ impl TextInput {
             last_line_height: px(22.0),
             last_bounds: None,
             is_selecting: false,
+            read_only: false,
         }
     }
 
@@ -154,6 +156,14 @@ impl TextInput {
     pub fn set_border_override(&mut self, color: Option<Hsla>, cx: &mut Context<Self>) {
         if self.border_override != color {
             self.border_override = color;
+            cx.notify();
+        }
+    }
+
+    /// Keeps selection and copy available while refusing user text mutations.
+    pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
+        if self.read_only != read_only {
+            self.read_only = read_only;
             cx.notify();
         }
     }
@@ -556,6 +566,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -600,6 +613,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))

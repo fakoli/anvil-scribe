@@ -311,7 +311,16 @@ class ScribeServerTests(unittest.TestCase):
             self.assertEqual(_request(port, "DELETE", profiles + "/" + custom, headers=headers)[0], 204)
             self.assertEqual(save_as(custom, "earlier-recording")[2]["output"]["profileLabel"], custom)
             self.assertEqual(save_as("custom-never-issued", "unknown-profile")[0], 400)
+            with mock.patch.object(service, "MAX_RECENTLY_DELETED_PROFILES", 1):
+                _, _, second = _request(port, "POST", profiles, headers=js_headers,
+                                        body=json.dumps({"label": "Notes", "prompt": "Use notes."}).encode())
+                second_id = second["profile"]["id"]
+                self.assertEqual(_request(port, "DELETE", profiles + "/" + second_id, headers=headers)[0], 204)
+                self.assertEqual(save_as(custom, "new-save")[0], 400)
+                self.assertEqual(save_as(custom, "active-profile")[2]["output"]["profileLabel"], "Checklist")
+                self.assertEqual(save_as(second_id, "latest")[2]["output"]["profileLabel"], second_id)
             catalog = (config.data_dir / service._PROFILES_FILE).read_text()
+            self.assertEqual(json.loads(catalog)["retiredProfileIds"], [second_id])
             self.assertNotIn("Checklist", catalog)
             self.assertNotIn("Only tasks.", catalog)
             self.assertEqual(_request(port, "DELETE", path, headers=headers)[0], 204)

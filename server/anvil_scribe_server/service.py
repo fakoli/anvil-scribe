@@ -75,6 +75,7 @@ BYTES_PER_SECOND = SAMPLE_RATE * 2
 # 130 s of PCM16 plus a header stays under the gateway's default 4 MiB decoded-input limit.
 MAX_SEGMENT_SECONDS = 130
 MAX_CUSTOM_PROFILES = 64
+MAX_RECENTLY_DELETED_PROFILES = 64
 MAX_TRANSCRIPT_BYTES = 64 * 1024
 MAX_STEERING_BYTES = 2048
 MAX_LIVE_DRAFT_BYTES = 4096
@@ -1090,12 +1091,12 @@ class MemoStore:
         retired = value.get("retiredProfileIds", [])
         if not isinstance(retired, list) or any(not isinstance(key, str) for key in retired):
             raise _Refusal(500, "profiles store is unreadable")
-        return {"profiles": profiles, "builtinTargets": builtin_targets, "retiredProfileIds": retired}
+        return {"profiles": profiles, "builtinTargets": builtin_targets, "retiredProfileIds": retired[-MAX_RECENTLY_DELETED_PROFILES:]}
 
     def _write_profiles_doc(self, profiles: list, builtin_targets: dict, retired: list) -> None:
         doc = {"profiles": profiles}
         if retired:
-            doc["retiredProfileIds"] = retired
+            doc["retiredProfileIds"] = retired[-MAX_RECENTLY_DELETED_PROFILES:]
         if builtin_targets:
             doc["builtinTargets"] = builtin_targets
         _write_json(self.root / _PROFILES_FILE, doc)
@@ -1456,7 +1457,7 @@ def make_server(config: ScribeConfig, *,
                 if known is not None:
                     profile_label = known["label"]
                 elif profile_id in store._read_profiles_doc().get("retiredProfileIds", []):
-                    # Deletion keeps only the opaque ID. No deleted prompt or label is retained.
+                    # The catalog remembers only the opaque ID for a recently deleted profile.
                     profile_label = profile_id
                 else:
                     raise _Refusal(400, "unknown profile")
