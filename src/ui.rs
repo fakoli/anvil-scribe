@@ -374,11 +374,10 @@ impl AnvilScribeApp {
         for (prof_id, target_id) in persisted.builtin_default_targets {
             workspace.builtin_default_targets.insert(prof_id, target_id);
         }
-        if let Some(explicit) = persisted.default_target_is_explicit {
-            workspace.restore_default_target_with_explicit(&persisted.default_target_id, explicit);
-        } else {
-            workspace.restore_default_target(&persisted.default_target_id);
-        }
+        workspace.restore_default_target(
+            &persisted.default_target_id,
+            persisted.default_target_is_explicit,
+        );
         workspace.restore_compose_selection(
             &persisted.last_compose_profile_id,
             persisted.last_compose_target_ids.into_iter().collect(),
@@ -2565,17 +2564,21 @@ impl AnvilScribeApp {
                     return;
                 }
                 match result {
-                    Ok(remote) => {
+                    Ok(remote) if !remote.builtin
+                        && this.workspace.rekey_custom_profile(&local_id, &remote.id) =>
+                    {
                         this.profile_sync.remove(&local_id);
-                        this.workspace.rekey_custom_profile(&local_id, remote.id.clone());
                         if this.selected_profile_detail_id == local_id {
                             this.selected_profile_detail_id = remote.id;
                         }
                         this.persist_settings();
                     }
-                    Err(err) => {
+                    rejected => {
                         this.profile_sync.insert(local_id, ProfileSync::LocalOnly);
-                        this.workspace.last_error = Some(err.user_message().to_string());
+                        this.workspace.last_error = Some(match rejected {
+                            Ok(_) => "The server returned an invalid profile ID. Sync to check the saved profiles.".into(),
+                            Err(err) => err.user_message().to_string(),
+                        });
                     }
                 }
                 cx.notify();

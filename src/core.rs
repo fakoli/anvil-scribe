@@ -1194,34 +1194,30 @@ impl WorkspaceState {
 
     /// Adopts the server-assigned ID for a newly created custom profile so subsequent
     /// edits, target updates, and deletes reference the exact remote profile ID.
-    pub fn rekey_custom_profile(&mut self, local_id: &str, remote_id: String) {
-        let trimmed = remote_id.trim();
-        if trimmed.is_empty()
-            || trimmed == local_id
-            || is_builtin_profile_id(trimmed)
-            || trimmed == FREEFORM_PROFILE_ID
+    pub fn rekey_custom_profile(&mut self, local_id: &str, remote_id: &str) -> bool {
+        if !is_profile_preference_id(remote_id)
+            || is_builtin_profile_id(remote_id)
+            || remote_id == FREEFORM_PROFILE_ID
+            || self.custom_profiles.iter().any(|p| p.id == remote_id && p.id != local_id)
         {
-            return;
+            return false;
         }
-        if self.custom_profiles.iter().any(|p| p.id == trimmed) {
-            return;
-        }
-        if let Some(profile) = self.custom_profiles.iter_mut().find(|p| p.id == local_id) {
-            profile.id = trimmed.to_string();
-        } else {
-            return;
-        }
+        let Some(profile) = self.custom_profiles.iter_mut().find(|p| p.id == local_id) else {
+            return false;
+        };
+        profile.id = remote_id.to_string();
         if self.last_compose_profile_id == local_id {
-            self.last_compose_profile_id = trimmed.to_string();
+            self.last_compose_profile_id = remote_id.to_string();
         }
         if let Some(target_id) = self.last_compose_target_ids.remove(local_id) {
-            self.last_compose_target_ids.insert(trimmed.to_string(), target_id);
+            self.last_compose_target_ids.insert(remote_id.to_string(), target_id);
         }
         for memo in &mut self.memos {
             if memo.selected_profile_id == local_id {
-                memo.selected_profile_id = trimmed.to_string();
+                memo.selected_profile_id = remote_id.to_string();
             }
         }
+        true
     }
 
     pub fn find_profile(&self, profile_id: &str) -> Option<ScribeProfile> {
@@ -2539,14 +2535,10 @@ impl WorkspaceState {
         self.set_default_target(target_id, false, true);
     }
 
-    /// Restores a persisted app default before a remote target catalog is hydrated.
-    pub fn restore_default_target(&mut self, target_id: &str) {
-        self.restore_default_target_with_explicit(target_id, target_id != DEFAULT_TARGET_ID);
-    }
-
-    /// Restores a persisted default together with whether the user deliberately selected it.
-    pub fn restore_default_target_with_explicit(&mut self, target_id: &str, explicit: bool) {
-        self.set_default_target(target_id, true, explicit);
+    /// Legacy settings saved automatic server defaults without a marker. Only an
+    /// explicit choice should block recording when its model leaves the catalog.
+    pub fn restore_default_target(&mut self, target_id: &str, explicit: Option<bool>) {
+        self.set_default_target(target_id, true, explicit.unwrap_or(false));
     }
 
     fn set_default_target(
@@ -2764,7 +2756,7 @@ mod tests {
         ws.builtin_default_targets
             .insert("email".into(), "profile-target".into());
         ws.select_profile("email", 101);
-        ws.restore_default_target("app-target");
+        ws.restore_default_target("app-target", Some(true));
 
         // A cold launch has not fetched remote targets, so retain the setting
         // while Compose waits for the server catalog.
@@ -2797,7 +2789,7 @@ mod tests {
 
         let mut unavailable = WorkspaceState::new(200);
         unavailable.settings.server_url = "https://example.test".into();
-        unavailable.restore_default_target("missing-target");
+        unavailable.restore_default_target("missing-target", Some(true));
         unavailable.apply_remote_sync(
             "https://example.test".into(),
             vec![remote_target("available-target")],
@@ -3056,7 +3048,7 @@ mod tests {
     fn remote_sync_preserves_unavailable_saved_defaults_and_selection() {
         let mut ws = WorkspaceState::new(100);
         ws.settings.server_url = "https://scribe.example.test".to_string();
-        ws.restore_default_target("saved-remote");
+        ws.restore_default_target("saved-remote", Some(true));
         ws.restore_compose_selection(
             "tasks",
             HashMap::from([("tasks".to_string(), "saved-remote".to_string())]),
@@ -3093,7 +3085,7 @@ mod tests {
         let mut ws = WorkspaceState::new(100);
         ws.select_profile("tasks", 100);
         ws.select_compose_target("secondary");
-        ws.restore_default_target_with_explicit("secondary", true);
+        ws.restore_default_target("secondary", Some(true));
         assert_eq!(ws.last_compose_target_ids.get("tasks").unwrap(), "secondary");
         assert!(!ws.server_changed(""));
         assert!(ws.server_changed("https://scribe.example.test"));
@@ -3143,9 +3135,22 @@ mod tests {
         );
         assert_eq!(neutral.settings.default_target_id, "declared-default");
 
+        let mut legacy = WorkspaceState::new(150);
+        legacy.settings.server_url = "https://scribe.example.test".into();
+        legacy.restore_default_target("old-default", None);
+        legacy.apply_remote_sync(
+            "https://scribe.example.test".into(),
+            vec![target("new-default")],
+            Vec::new(),
+            Vec::new(),
+            151,
+        );
+        assert_eq!(legacy.selected_compose_target().unwrap().id, "new-default");
+        assert!(!legacy.settings.default_target_is_explicit);
+
         let mut explicit = WorkspaceState::new(200);
         explicit.settings.server_url = "https://scribe.example.test".to_string();
-        explicit.restore_default_target_with_explicit(DEFAULT_TARGET_ID, true);
+        explicit.restore_default_target(DEFAULT_TARGET_ID, Some(true));
         explicit.apply_remote_sync(
             "https://scribe.example.test".to_string(),
             vec![target("declared-default"), target(DEFAULT_TARGET_ID)],
@@ -3892,7 +3897,13 @@ mod tests {
             .unwrap();
         ws.select_profile(&created.id, 107);
         ws.select_compose_target("primary");
-        ws.rekey_custom_profile(&created.id, "srv-prof-42".into());
+        let other = ws.duplicate_profile("tasks").unwrap();
+        for invalid_id in ["", " ", "bad/id", "email", FREEFORM_PROFILE_ID, &other.id] {
+            assert!(!ws.rekey_custom_profile(&created.id, invalid_id));
+            assert_eq!(ws.last_compose_profile_id, created.id);
+            assert!(ws.find_profile(&created.id).is_some());
+        }
+        assert!(ws.rekey_custom_profile(&created.id, "srv-prof-42"));
         assert!(ws.find_profile(&created.id).is_none());
         assert!(ws.find_profile("srv-prof-42").is_some());
         assert_eq!(ws.active_memo().selected_profile_id, "srv-prof-42");
