@@ -196,6 +196,8 @@ class BrowserStudioTest(unittest.TestCase):
 
         self.assertEqual(page.locator("#record").inner_text().strip(), "")
         self.assertTrue(page.get_by_role("button", name="Start recording").is_visible())
+        self.assertTrue(page.get_by_role("group", name="Live dictation controls").is_visible())
+        self.assertTrue(page.get_by_role("group", name="Transcript", exact=True).is_visible())
         for width, height in ((1280, 840), (1024, 768), (820, 560), (768, 1024), (390, 844), (320, 690)):
             page.set_viewport_size({"width": width, "height": height})
             boxes = page.locator("button:visible, input:visible, select:visible, textarea:visible").evaluate_all("els => els.map(el => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })")
