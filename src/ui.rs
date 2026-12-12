@@ -357,7 +357,11 @@ impl AnvilScribeApp {
         for (prof_id, target_id) in persisted.builtin_default_targets {
             workspace.builtin_default_targets.insert(prof_id, target_id);
         }
-        workspace.restore_default_target(&persisted.default_target_id);
+        if let Some(explicit) = persisted.default_target_is_explicit {
+            workspace.restore_default_target_with_explicit(&persisted.default_target_id, explicit);
+        } else {
+            workspace.restore_default_target(&persisted.default_target_id);
+        }
         workspace.restore_compose_selection(
             &persisted.last_compose_profile_id,
             persisted.last_compose_target_ids.into_iter().collect(),
@@ -787,6 +791,7 @@ impl AnvilScribeApp {
             scale_index: self.scale_index,
             ruled_paper: self.ruled_paper,
             default_target_id: self.workspace.settings.default_target_id.clone(),
+            default_target_is_explicit: Some(self.workspace.settings.default_target_is_explicit),
             builtin_default_targets,
             last_compose_profile_id: self.workspace.last_compose_profile_id.clone(),
             last_compose_target_ids: self
@@ -801,6 +806,7 @@ impl AnvilScribeApp {
         // that URL with model choices from the previously connected server.
         if self.workspace.server_changed(&snapshot.server_url) {
             snapshot.default_target_id = crate::core::DEFAULT_TARGET_ID.to_string();
+            snapshot.default_target_is_explicit = Some(false);
             snapshot.builtin_default_targets.clear();
             snapshot.last_compose_target_ids.clear();
         }

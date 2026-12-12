@@ -335,7 +335,7 @@ class ScribeServerTests(unittest.TestCase):
         self.assertEqual(task_list["label"], "Task list")
         self.assertEqual(task_list["prompt"], service._TASK_LIST_PROMPT)
         self.assertIn("Use only explicitly requested actions", task_list["prompt"])
-        self.assertIn("Copy every other line exactly and in order", task_list["prompt"])
+        self.assertIn("Copy every other checklist line exactly and in order", task_list["prompt"])
         self.assertIn("Do not invent details.", task_list["prompt"])
         self.assertIn("Keep existing checkboxes as they are", task_list["prompt"])
 

@@ -119,6 +119,8 @@ pub struct PersistedSettings {
     pub scale_index: usize,
     pub ruled_paper: bool,
     pub default_target_id: String,
+    /// Older settings didn't distinguish an explicit choice from a server default.
+    pub default_target_is_explicit: Option<bool>,
     pub builtin_default_targets: BTreeMap<String, String>,
     pub last_compose_profile_id: String,
     pub last_compose_target_ids: BTreeMap<String, String>,
@@ -136,6 +138,7 @@ impl Default for PersistedSettings {
             scale_index: DEFAULT_SCALE_INDEX,
             ruled_paper: true,
             default_target_id: DEFAULT_TARGET_ID.to_string(),
+            default_target_is_explicit: None,
             builtin_default_targets: BTreeMap::new(),
             last_compose_profile_id: FREEFORM_PROFILE_ID.to_string(),
             last_compose_target_ids: BTreeMap::new(),
@@ -240,6 +243,7 @@ impl PersistedSettings {
             scale_index,
             ruled_paper: self.ruled_paper,
             default_target_id,
+            default_target_is_explicit: self.default_target_is_explicit,
             builtin_default_targets,
             last_compose_profile_id,
             last_compose_target_ids,
@@ -452,6 +456,7 @@ mod tests {
             scale_index: 3,
             ruled_paper: false,
             default_target_id: "primary".to_string(),
+            default_target_is_explicit: Some(true),
             builtin_default_targets: builtin_map,
             last_compose_profile_id: "tasks".to_string(),
             last_compose_target_ids: remembered_targets,
@@ -476,6 +481,7 @@ mod tests {
         assert_eq!(loaded.scale_index, 3);
         assert!(!loaded.ruled_paper);
         assert_eq!(loaded.default_target_id, "primary");
+        assert_eq!(loaded.default_target_is_explicit, Some(true));
         assert_eq!(loaded.last_compose_profile_id, "tasks");
         assert_eq!(
             loaded.last_compose_target_ids.get("tasks").map(String::as_str),
@@ -520,6 +526,8 @@ mod tests {
         )
         .expect("write old settings");
         let old = load_from_path(&old_path);
+        assert_eq!(old.default_target_id, "primary");
+        assert_eq!(old.default_target_is_explicit, None);
         assert_eq!(old.last_compose_profile_id, FREEFORM_PROFILE_ID);
         assert!(old.last_compose_target_ids.is_empty());
 

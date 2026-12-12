@@ -220,6 +220,8 @@ pub struct ScribeSettings {
     pub server_auth_ref: String,
     /// App-level default model target ID used when a profile has no custom `default_target`.
     pub default_target_id: String,
+    /// Whether `default_target_id` is a deliberate user choice rather than a neutral default.
+    pub default_target_is_explicit: bool,
     pub custom_targets: Vec<ModelTarget>,
 }
 
@@ -230,6 +232,7 @@ impl Default for ScribeSettings {
             server_url: String::new(),
             server_auth_ref: String::new(),
             default_target_id: DEFAULT_TARGET_ID.to_string(),
+            default_target_is_explicit: false,
             custom_targets: Vec::new(),
         }
     }
@@ -329,7 +332,7 @@ pub fn builtin_profiles() -> Vec<ScribeProfile> {
             description: "Action items as a checklist.".into(),
             prompt: r#"Maintain a checklist of requests. Ignore explanations, background, completion status and comments. Never turn a statement about existing plans into a new task. Return only checklist lines, starting immediately with a checkbox. No heading or remarks. For new tasks use this format:
 - [ ] Action | Deadline
-Without a deadline use "- [ ] Action". Write concise actions in sentence case. Preserve facts, names, numbers and essential qualifiers exactly. Do not invent details. Move all scheduling words to the deadline field. Remove dates and times from the action. Example: "Book a room for Monday morning" becomes "- [ ] Book a room | Monday morning". Correct only the requested items. Copy every other line exactly and in order. Keep existing checkboxes as they are, even if already checked. If nothing changed, copy the list verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field."#.to_string(),
+Without a deadline use "- [ ] Action". Write concise actions in sentence case. Preserve facts, names, numbers and essential qualifiers exactly. Do not invent details. Keep dates identifying a document or event in the action. Move only the requested day and time for the task itself to the deadline field. Never repeat a deadline in the action. Ignore non-checklist lines in the current draft. Correct only the requested items. Copy every other checklist line exactly and in order. Keep existing checkboxes as they are, even if already checked. If nothing changed, return the checklist lines verbatim. Use only explicitly requested actions and deadlines. When replacing a deadline, discard its old time unless the new request includes one. Use neutral wording instead of first person. Capitalize the first word in each field."#.to_string(),
             builtin: true,
             default_target: None,
         },
@@ -856,6 +859,8 @@ pub struct WorkspaceState {
     pub connection_status: RemoteConnectionStatus,
     /// Server-published targets hydrated while connected.
     pub remote_targets: Vec<ModelTarget>,
+    /// Whether the current connection has supplied a target catalog, including an empty one.
+    pub remote_target_catalog_hydrated: bool,
     /// Server URL for which the user explicitly approved sending transcripts in this session.
     pub remote_send_confirmed_url: Option<String>,
     /// Per-memo unknown-outcome reconciliation gates (keyed by local memo ID).
@@ -894,6 +899,7 @@ impl WorkspaceState {
             settings,
             connection_status: RemoteConnectionStatus::Offline,
             remote_targets: Vec::new(),
+            remote_target_catalog_hydrated: false,
             remote_send_confirmed_url: None,
             unresolved_jobs: HashMap::new(),
             compose_target_id,
@@ -930,10 +936,10 @@ impl WorkspaceState {
     }
 
     pub fn all_targets(&self) -> Vec<ModelTarget> {
-        let mut list = if self.remote_targets.is_empty() {
-            builtin_targets()
-        } else {
+        let mut list = if self.remote_target_catalog_hydrated {
             self.remote_targets.clone()
+        } else {
+            builtin_targets()
         };
         for custom in &self.settings.custom_targets {
             if !list.iter().any(|t| t.id == custom.id) {
@@ -983,6 +989,7 @@ impl WorkspaceState {
         self.last_compose_target_ids.clear();
         self.builtin_default_targets.clear();
         self.settings.default_target_id = DEFAULT_TARGET_ID.to_string();
+        self.settings.default_target_is_explicit = false;
         let active_profile_id = self.active_memo().selected_profile_id.clone();
         self.compose_target_id = self.preferred_target_id_for_profile(&active_profile_id);
     }
@@ -1004,6 +1011,7 @@ impl WorkspaceState {
         self.connection_status = RemoteConnectionStatus::Offline;
         self.settings.connection_mode = ConnectionMode::Offline;
         self.remote_targets.clear();
+        self.remote_target_catalog_hydrated = false;
         self.remote_send_confirmed_url = None;
         self.pending_rewrite = None;
         self.audio_upload_in_flight = false;
@@ -1037,21 +1045,17 @@ impl WorkspaceState {
         self.connection_status = RemoteConnectionStatus::Connected { server_url };
         self.last_error = None;
 
-        if !targets.is_empty() {
-            self.remote_targets = targets;
-            // A fresh device has the neutral built-in default. If this server exposes only
-            // declared remote targets, adopt its first declared target once; never replace
-            // an explicitly saved target that is merely unavailable right now.
-            if self.settings.default_target_id == DEFAULT_TARGET_ID
-                && self.find_target(DEFAULT_TARGET_ID).is_none()
-            {
-                if let Some(target) = self.remote_targets.first() {
-                    self.settings.default_target_id = target.id.clone();
-                }
+        self.remote_targets = targets;
+        self.remote_target_catalog_hydrated = true;
+        // The client puts the server's declared default first. An explicitly saved
+        // choice remains selected even while that target is unavailable.
+        if !self.settings.default_target_is_explicit {
+            if let Some(target) = self.remote_targets.first() {
+                self.settings.default_target_id = target.id.clone();
             }
         }
 
-        if !profiles.is_empty() {
+        if switched_server || !profiles.is_empty() {
             let mut next_custom = Vec::new();
             for p in profiles {
                 if is_builtin_profile_id(&p.id) {
@@ -2527,20 +2531,31 @@ impl WorkspaceState {
 
     /// Sets the app-level default model target in Settings.
     pub fn select_default_target(&mut self, target_id: &str) {
-        self.set_default_target(target_id, false);
+        self.set_default_target(target_id, false, true);
     }
 
     /// Restores a persisted app default before a remote target catalog is hydrated.
     pub fn restore_default_target(&mut self, target_id: &str) {
-        self.set_default_target(target_id, true);
+        self.restore_default_target_with_explicit(target_id, target_id != DEFAULT_TARGET_ID);
     }
 
-    fn set_default_target(&mut self, target_id: &str, allow_unavailable: bool) {
+    /// Restores a persisted default together with whether the user deliberately selected it.
+    pub fn restore_default_target_with_explicit(&mut self, target_id: &str, explicit: bool) {
+        self.set_default_target(target_id, true, explicit);
+    }
+
+    fn set_default_target(
+        &mut self,
+        target_id: &str,
+        allow_unavailable: bool,
+        explicit: bool,
+    ) {
         let trimmed = target_id.trim();
         if trimmed.is_empty() || (!allow_unavailable && self.find_target(trimmed).is_none()) {
             return;
         }
         self.settings.default_target_id = trimmed.to_string();
+        self.settings.default_target_is_explicit = explicit;
         let active_profile_id = self.active_memo().selected_profile_id.clone();
         self.compose_target_id = self.preferred_target_id_for_profile(&active_profile_id);
         self.last_error = None;
@@ -2648,7 +2663,10 @@ impl WorkspaceState {
             return Ok(());
         }
         if self.settings.default_target_id == target_id {
-            self.settings.default_target_id = DEFAULT_TARGET_ID.to_string();
+            self.settings.default_target_id = self.remote_targets.first()
+                .map(|target| target.id.clone())
+                .unwrap_or_else(|| DEFAULT_TARGET_ID.to_string());
+            self.settings.default_target_is_explicit = false;
         }
         self.last_compose_target_ids.retain(|_, target| target != target_id);
         self.builtin_default_targets.retain(|_, target| target != target_id);
@@ -2658,8 +2676,8 @@ impl WorkspaceState {
             }
         }
         if self.compose_target_id == target_id {
-            let active_prof = self.active_memo().selected_profile_id.clone();
-            self.compose_target_id = self.preferred_target_id_for_profile(&active_prof);
+            let active_profile_id = self.active_memo().selected_profile_id.clone();
+            self.compose_target_id = self.preferred_target_id_for_profile(&active_profile_id);
         }
         self.last_error = None;
         Ok(())
@@ -3060,6 +3078,123 @@ mod tests {
         assert_eq!(ws.settings.default_target_id, "remote-only");
         assert_eq!(ws.compose_target_id, "remote-only");
         assert!(ws.selected_compose_target().is_some());
+    }
+
+    #[test]
+    fn remote_catalog_default_does_not_override_an_explicit_voice_choice() {
+        let target = |id: &str| ModelTarget {
+            id: id.to_string(),
+            label: id.to_string(),
+            detail: "Synthetic target".to_string(),
+            model: id.to_string(),
+            provider: ModelProvider::AnvilServing,
+            endpoint_url: String::new(),
+            credential_ref: String::new(),
+            builtin: false,
+        };
+        let mut neutral = WorkspaceState::new(100);
+        neutral.apply_remote_sync(
+            "https://scribe.example.test".to_string(),
+            vec![target("declared-default"), target(DEFAULT_TARGET_ID)],
+            Vec::new(),
+            Vec::new(),
+            101,
+        );
+        assert_eq!(neutral.settings.default_target_id, "declared-default");
+
+        let mut explicit = WorkspaceState::new(200);
+        explicit.restore_default_target_with_explicit(DEFAULT_TARGET_ID, true);
+        explicit.apply_remote_sync(
+            "https://scribe.example.test".to_string(),
+            vec![target("declared-default"), target(DEFAULT_TARGET_ID)],
+            Vec::new(),
+            Vec::new(),
+            201,
+        );
+        assert_eq!(explicit.settings.default_target_id, DEFAULT_TARGET_ID);
+        assert!(explicit.settings.default_target_is_explicit);
+    }
+
+    #[test]
+    fn empty_remote_catalog_blocks_builtin_targets_and_retires_old_catalogs() {
+        let remote_target = |id: &str| ModelTarget {
+            id: id.to_string(),
+            label: id.to_string(),
+            detail: "Synthetic target".to_string(),
+            model: id.to_string(),
+            provider: ModelProvider::AnvilServing,
+            endpoint_url: String::new(),
+            credential_ref: String::new(),
+            builtin: false,
+        };
+        let remote_profile = ScribeProfile {
+            id: "remote-profile".to_string(),
+            label: "Remote profile".to_string(),
+            description: String::new(),
+            prompt: String::new(),
+            builtin: false,
+            default_target: None,
+        };
+        let mut ws = WorkspaceState::new(100);
+        ws.apply_remote_sync(
+            "https://first.example.test".to_string(),
+            vec![remote_target("first-target")],
+            vec![remote_profile],
+            Vec::new(),
+            101,
+        );
+        assert!(ws.find_target("first-target").is_some());
+        assert!(ws.find_profile("remote-profile").is_some());
+
+        ws.apply_remote_sync(
+            "https://second.example.test".to_string(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            102,
+        );
+        ws.update_transcript("Draft".to_string(), 103);
+        assert!(ws.find_target("first-target").is_none());
+        assert!(ws.find_profile("remote-profile").is_none());
+        assert!(ws.selected_compose_target().is_none());
+        assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::TargetUnavailable));
+    }
+
+    #[test]
+    fn deleting_active_custom_target_uses_an_available_remote_fallback() {
+        let mut ws = WorkspaceState::new(100);
+        ws.apply_remote_sync(
+            "https://scribe.example.test".to_string(),
+            vec![ModelTarget {
+                id: "remote-default".to_string(),
+                label: "Remote default".to_string(),
+                detail: "Synthetic target".to_string(),
+                model: "synthetic-model".to_string(),
+                provider: ModelProvider::AnvilServing,
+                endpoint_url: String::new(),
+                credential_ref: String::new(),
+                builtin: false,
+            }],
+            Vec::new(),
+            Vec::new(),
+            101,
+        );
+        let custom = ws
+            .add_custom_target(TargetInput {
+                label: "Temporary".to_string(),
+                detail: String::new(),
+                model: "temporary-model".to_string(),
+                endpoint_url: "https://temporary.example.test/v1".to_string(),
+                credential_ref: String::new(),
+            })
+            .unwrap();
+        ws.select_compose_target(&custom.id);
+        ws.delete_custom_target(&custom.id).unwrap();
+
+        assert_eq!(ws.compose_target_id, "remote-default");
+        assert!(ws.selected_compose_target().is_some());
+        ws.new_memo(102);
+        assert_eq!(ws.compose_target_id, "remote-default");
     }
 
     #[test]
