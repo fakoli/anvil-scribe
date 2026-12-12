@@ -258,6 +258,8 @@ class BrowserStudioTest(unittest.TestCase):
 
     def test_rewrite_after_lost_response_and_studio_crud(self) -> None:
         """Use the bundled backend so the browser cannot define its own save contract."""
+        from unittest.mock import patch
+
         from playwright.sync_api import expect
 
         sys.path.insert(0, str(REPO_ROOT / "server"))
@@ -292,8 +294,12 @@ class BrowserStudioTest(unittest.TestCase):
             headers = {**route.request.headers, "Authorization": f"Bearer {session}"}
             if route.request.url.endswith("/process"):
                 keys.append(route.request.headers["idempotency-key"])
-                if len(keys) == 1:
-                    response = route.fetch(headers=headers)
+                if len(keys) in (1, 3):
+                    # Lose both replies. Only the first receipt is pruned, while
+                    # both outputs remain in the real server's saved memo.
+                    limit = 0 if len(keys) == 1 else service.MAX_MEMO_JOBS
+                    with patch.object(service, "MAX_MEMO_JOBS", limit):
+                        response = route.fetch(headers=headers)
                     self.assertTrue(response.ok)
                     return route.abort("connectionreset")
             return route.continue_(headers=headers)
@@ -323,16 +329,17 @@ class BrowserStudioTest(unittest.TestCase):
         page.wait_for_selector('#notebook-sheet[data-state="failed"]')
         page.click("#nb-rerun")
         expect(page.locator("#nb-text")).to_have_text("- [ ] Buy oat milk.")
-        self.assertEqual(len(keys), 2)
-        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(keys), 1)
         self.assertEqual(rewrites, ["Buy oat milk."])
         # A confirmed failed job must get a fresh key. A successful Re-run also
         # starts a distinct operation, leaving the previous page in place.
         page.click("#nb-rerun")
         page.wait_for_selector('#notebook-sheet[data-state="failed"]')
         page.click("#nb-rerun")
+        page.wait_for_selector('#notebook-sheet[data-state="failed"]')
+        page.click("#nb-rerun")
         page.wait_for_selector('#notebook-sheet[data-state="ready"]')
-        self.assertEqual(len(keys), 4)
+        self.assertEqual(len(keys), 3)
         self.assertEqual(len(set(keys)), 3)
         self.assertEqual(rewrites, ["Buy oat milk."] * 3)
         expect(page.locator("#notebook-tabs button")).to_have_count(2)
@@ -405,6 +412,15 @@ class BrowserStudioTest(unittest.TestCase):
             page.wait_for_selector('#notebook-sheet[data-state="failed"]')
             self.assertNotIn("Incorrect", page.inner_text("#nb-text"))
             page.unroute("**/v1/memos/new/process")
+        # No receipt and no matching output means the outcome is uncertain.
+        # A retry must not silently start another rewrite.
+        page.route("**/v1/memos/new/jobs/*", lambda route: route.fulfill(json={
+            "memoId": memo["id"], "status": "not_found",
+            "idempotencyKey": route.request.url.rsplit("/", 1)[-1],
+        }))
+        page.route("**/v1/memos/new", lambda route: route.fulfill(json=memo))
+        page.click("#nb-rerun")
+        page.locator("#nb-text").filter(has_text="Check History").wait_for(timeout=3_000)
         page.click("#new-memo")
         memo["outputs"] = {}
         page.click("#record")

@@ -870,6 +870,7 @@ async function runRewrite(memo = currentMemo, profileId = selectedProfile, targe
   rewriteAbort = controller;
   try {
     const path = `/v1/memos/${encodeURIComponent(memo.id)}`;
+    let output;
     if (retry?.idempotencyKey) {
       // A lost reply may hide a committed output. Only a confirmed failed job
       // may start new model work on this page.
@@ -879,17 +880,29 @@ async function runRewrite(memo = currentMemo, profileId = selectedProfile, targe
         throw new Error('Cannot confirm the previous rewrite. Check History.');
       }
       if (job.status === 'pending') throw new Error('The previous rewrite is still running.');
+      if (job.status !== 'not_found' && (job.profile !== profileId || job.target !== targetId
+        || job.transcriptRevision !== payload.expectedRevision)) {
+        throw new Error('The previous job does not match this page.');
+      }
       if (job.status === 'failed') {
-        if (job.profile !== profileId || job.target !== targetId || job.transcriptRevision !== payload.expectedRevision) {
-          throw new Error('The failed job does not match this page.');
-        }
         pendingEntry.idempotencyKey = crypto.randomUUID();
+      } else {
+        // The server can prune a receipt while retaining the saved output.
+        const saved = studioAudio.validateMemo(await api(path, { controller }), memo.id);
+        const matches = saved.outputs.filter(page => page.idempotencyKey === retry.idempotencyKey);
+        if (matches.length !== 1 || (job.status === 'succeeded' && matches[0].id !== job.outputId)) {
+          throw new Error('Cannot confirm the previous rewrite. Check History before starting a new one.');
+        }
+        output = matches[0];
       }
     }
-    const { output } = await api(`${path}/process`, {
-      method: 'POST', json: payload, timeoutMs: PROCESS_TIMEOUT_MS, controller,
-      headers: studio ? { 'Idempotency-Key': pendingEntry.idempotencyKey } : {},
-    });
+    if (!output) {
+      const result = await api(`${path}/process`, {
+        method: 'POST', json: payload, timeoutMs: PROCESS_TIMEOUT_MS, controller,
+        headers: studio ? { 'Idempotency-Key': pendingEntry.idempotencyKey } : {},
+      });
+      output = result.output;
+    }
     if (closed || gen !== configGeneration) return;
     if (studio && (typeof output?.id !== 'string' || !output.id || typeof output.text !== 'string'
       || !output.text.trim() || output.profile !== profileId || output.target !== targetId
