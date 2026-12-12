@@ -7823,7 +7823,7 @@ impl Render for AnvilScribeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let recording_or_uploading = self.workspace.is_recording() || self.workspace.audio_upload_in_flight;
         self.transcript_input
-            .update(cx, |input, cx| input.set_read_only(recording_or_uploading, cx));
+            .update(cx, |input, _| input.set_read_only(recording_or_uploading));
         let t = self.theme();
 
         #[cfg(target_os = "macos")]
