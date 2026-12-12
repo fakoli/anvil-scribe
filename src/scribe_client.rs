@@ -295,6 +295,22 @@ pub struct RemoteOutput {
     pub created_at: u64,
 }
 
+/// One ephemeral formatted update produced while a microphone recording is active.
+/// It is deliberately separate from a stored memo or rewrite output.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct LivePreview {
+    #[serde(default)]
+    pub transcript: String,
+    #[serde(default)]
+    pub draft: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, rename = "clientRevision")]
+    pub client_revision: u64,
+    #[serde(default, rename = "elapsedMs")]
+    pub elapsed_ms: u64,
+}
+
 impl RemoteOutput {
     /// Converts a server output into a local [`MemoOutput`].
     ///
@@ -1079,6 +1095,53 @@ impl ScribeClient {
         .map(OutputEnvelope::into_output)
     }
 
+    /// `POST /v1/memos/{id}/live-draft` persists a completed client preview beside raw audio.
+    pub fn save_live_draft(
+        &self,
+        memo_id: &str,
+        profile_id: &str,
+        target_id: &str,
+        steering: &str,
+        draft: &str,
+        expected_revision: u64,
+        client_revision: u64,
+        idempotency_key: &str,
+    ) -> Result<RemoteOutput, ScribeError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(rename = "profile")]
+            profile_id: &'a str,
+            #[serde(rename = "target")]
+            target_id: &'a str,
+            steering: &'a str,
+            draft: &'a str,
+            #[serde(rename = "expectedRevision")]
+            expected_revision: u64,
+            #[serde(rename = "clientRevision")]
+            client_revision: u64,
+        }
+        let url = self.endpoint(&["v1", "memos", memo_id, "live-draft"])?;
+        let idem_header = HeaderName::from_static("idempotency-key");
+        let idem_val =
+            HeaderValue::from_str(idempotency_key).map_err(|_| ScribeError::BadRequest)?;
+        self.send_json::<OutputEnvelope>(
+            self.process_client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .header(idem_header, idem_val)
+                .json(&Body {
+                    profile_id,
+                    target_id,
+                    steering,
+                    draft,
+                    expected_revision,
+                    client_revision,
+                }),
+            true,
+        )
+        .map(OutputEnvelope::into_output)
+    }
+
     /// `GET /v1/memos/{id}/jobs/{idempotencyKey}`
     pub fn reconcile_job(
         &self,
@@ -1132,30 +1195,40 @@ impl ScribeClient {
         self.send_empty(self.standard_client.delete(url))
     }
 
-    /// `POST /v1/memos/preview` (`multipart/form-data`, part `audio`).
-    ///
-    /// Returns the live preview transcript string for a trailing recording window.
+    /// `POST /v1/memos/preview` with one disjoint audio segment and the visible draft.
+    /// The service stores neither the audio nor this ephemeral draft.
     pub fn preview_audio(
         &self,
         filename: &str,
         content_type: &str,
         audio_bytes: &[u8],
-    ) -> Result<String, ScribeError> {
-        #[derive(Deserialize)]
-        struct PreviewResp {
-            #[serde(default)]
-            transcript: String,
-        }
-        let (header_ct, body) = build_audio_multipart(filename, content_type, audio_bytes, &[])?;
+        profile_id: &str,
+        target_id: &str,
+        steering: &str,
+        prior_draft: &str,
+        client_revision: u64,
+    ) -> Result<LivePreview, ScribeError> {
+        let revision = client_revision.to_string();
+        let (header_ct, body) = build_audio_multipart(
+            filename,
+            content_type,
+            audio_bytes,
+            &[
+                ("profile", profile_id),
+                ("target", target_id),
+                ("steering", steering),
+                ("priorDraft", prior_draft),
+                ("clientRevision", &revision),
+            ],
+        )?;
         let url = self.endpoint(&["v1", "memos", "preview"])?;
-        let resp: PreviewResp = self.send_json(
+        self.send_json(
             self.standard_client
                 .post(url)
                 .header(CONTENT_TYPE, header_ct)
                 .body(body),
             false,
-        )?;
-        Ok(resp.transcript)
+        )
     }
 
     /// `POST /v1/memos` (`multipart/form-data`, parts `audio`, `durationMs`, `origin`).
@@ -1239,7 +1312,7 @@ fn build_audio_multipart(
 
     // Additional text fields
     for (name, value) in extra_fields {
-        if name.contains(['\r', '\n', '"']) || value.contains(['\r', '\n']) {
+        if name.contains(['\r', '\n', '"']) {
             return Err(ScribeError::BadRequest);
         }
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -1740,7 +1813,21 @@ mod tests {
         let wav_bytes = crate::audio::encode_pcm16_wav(&[120i16, -240, 360, -480]);
         let expected_wav = wav_bytes.clone();
 
-        let (base_url, handle) = spawn_mock_server(3, move |req, stream| {
+        let (base_url, handle) = spawn_mock_server(4, move |req, stream| {
+            if req.method == "POST" && req.target == "/v1/memos/srv-mic-1/live-draft" {
+                assert_eq!(
+                    req.headers.get("idempotency-key").map(String::as_str),
+                    Some("live-preview-test")
+                );
+                assert!(req.body.contains("\"draft\":\"- [ ] Updated task\""));
+                assert!(req.body.contains("\"clientRevision\":7"));
+                write_http_response(
+                    stream,
+                    "200 OK",
+                    r#"{"output":{"id":"out-live-1","text":"- [ ] Updated task","mode":"client_submitted_live_draft"}}"#,
+                );
+                return;
+            }
             let ct = req
                 .headers
                 .get("content-type")
@@ -1775,10 +1862,14 @@ mod tests {
                 ("POST", "/v1/memos/preview") => {
                     assert!(req.body.contains("name=\"audio\"; filename=\"preview.wav\""));
                     assert!(req.body.contains("Content-Type: audio/wav\r\n\r\n"));
+                    assert!(req.body.contains("name=\"profile\"\r\n\r\ntasks\r\n"));
+                    assert!(req.body.contains("name=\"target\"\r\n\r\nvoice\r\n"));
+                    assert!(req.body.contains("name=\"priorDraft\"\r\n\r\n- [ ] Earlier task\r\n"));
+                    assert!(req.body.contains("name=\"clientRevision\"\r\n\r\n7\r\n"));
                     write_http_response(
                         stream,
                         "200 OK",
-                        r#"{"transcript":"Live preview voice note"}"#,
+                        r#"{"transcript":"Live preview voice note","draft":"- [ ] Updated task","model":"test","clientRevision":7,"elapsedMs":23}"#,
                     );
                 }
                 ("POST", "/v1/memos") if req.body.contains("desktop_mic") => {
@@ -1830,9 +1921,20 @@ mod tests {
             .with_bearer_token(Some("synthetic-test-token".to_string()));
 
         let preview = client
-            .preview_audio("preview.wav", "audio/wav", &wav_bytes)
+            .preview_audio(
+                "preview.wav",
+                "audio/wav",
+                &wav_bytes,
+                "tasks",
+                "voice",
+                "Keep corrections.",
+                "- [ ] Earlier task",
+                7,
+            )
             .expect("preview");
-        assert_eq!(preview, "Live preview voice note");
+        assert_eq!(preview.transcript, "Live preview voice note");
+        assert_eq!(preview.draft, "- [ ] Updated task");
+        assert_eq!(preview.client_revision, 7);
 
         let mic_memo = client
             .upload_audio_memo(
@@ -1845,6 +1947,19 @@ mod tests {
             .expect("mic upload");
         assert_eq!(mic_memo.id, "srv-mic-1");
         assert_eq!(mic_memo.origin, "desktop_mic");
+        let saved = client
+            .save_live_draft(
+                "srv-mic-1",
+                "tasks",
+                "voice",
+                "",
+                "- [ ] Updated task",
+                1,
+                7,
+                "live-preview-test",
+            )
+            .expect("save live draft");
+        assert_eq!(saved.id, "out-live-1");
 
         let nested_name = ["folder", "clip.wav"].join("/");
         let import_memo = client
@@ -1866,7 +1981,7 @@ mod tests {
 
         // Invalid content-type or empty bytes fail locally with BadRequest without network.
         assert_eq!(
-            client.preview_audio("bad.mp3", "audio/mpeg", &wav_bytes),
+            client.preview_audio("bad.mp3", "audio/mpeg", &wav_bytes, "tasks", "voice", "", "", 1),
             Err(ScribeError::BadRequest)
         );
         assert_eq!(

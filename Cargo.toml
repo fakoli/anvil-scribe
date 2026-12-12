@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Anvil Scribe cross-platform desktop studio built with Rust and GPUI."
 
+[features]
+# Private harness support. This is absent from normal application builds.
+test-support = []
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 cpal = "0.18.2"

@@ -754,7 +754,11 @@ pub enum RecordingState {
         elapsed_ms: u64,
         tick_index: usize,
         prior_transcript: String,
+        /// Disjoint transcript segments accepted from the preview route.
         live_preview: String,
+        /// The formatted text currently visible in the Source editor.
+        live_draft: String,
+        accepted_preview_revision: u64,
         /// Optional live RMS meter levels (`0..=100` per bar) from native microphone capture.
         live_levels_pct: Option<[u8; 4]>,
     },
@@ -1618,6 +1622,8 @@ impl WorkspaceState {
             tick_index: 0,
             prior_transcript,
             live_preview: String::new(),
+            live_draft: String::new(),
+            accepted_preview_revision: 0,
             live_levels_pct: None,
         };
         true
@@ -1663,6 +1669,8 @@ impl WorkspaceState {
         notice: String,
         now: u64,
     ) {
+        let keep_current_selection = self.active_memo_id != original_memo_id;
+        let selected_before_completion = self.active_memo_id.clone();
         if original_memo_id != remote_memo.id {
             self.restore_memo_transcript(original_memo_id, prior_transcript, now);
             let orig_is_blank_local = self
@@ -1680,6 +1688,13 @@ impl WorkspaceState {
             }
         }
         self.upsert_remote_memo_and_select(remote_memo, notice);
+        if keep_current_selection
+            && self.memos.iter().any(|memo| memo.id == selected_before_completion)
+        {
+            self.active_memo_id = selected_before_completion;
+            let profile_id = self.active_memo().selected_profile_id.clone();
+            self.compose_target_id = self.effective_target_for_profile(&profile_id).id;
+        }
     }
 
     /// Updates elapsed duration and live RMS waveform bars during native microphone capture.
@@ -1704,7 +1719,71 @@ impl WorkspaceState {
         true
     }
 
+    /// Returns the current ephemeral formatted draft to send with the next preview segment.
+    pub fn live_preview_draft(&self) -> String {
+        match &self.recording {
+            RecordingState::Recording { live_draft, .. } => live_draft.clone(),
+            RecordingState::Idle => String::new(),
+        }
+    }
+
+    pub fn accepted_live_preview_revision(&self) -> u64 {
+        match &self.recording {
+            RecordingState::Recording {
+                accepted_preview_revision,
+                ..
+            } => *accepted_preview_revision,
+            RecordingState::Idle => 0,
+        }
+    }
+
+    /// Applies a formatted draft returned by `/v1/memos/preview` exactly once.
+    ///
+    /// The raw capture remains separate until the complete recording is uploaded, so a
+    /// partial preview can never become a memo's preserved raw transcript.
+    pub fn set_live_preview_result(
+        &mut self,
+        transcript_segment: &str,
+        draft: &str,
+        client_revision: u64,
+        now: u64,
+    ) -> bool {
+        let transcript_segment = transcript_segment.trim();
+        let draft = draft.trim();
+        let RecordingState::Recording {
+            live_preview,
+            live_draft,
+            accepted_preview_revision,
+            ..
+        } = &mut self.recording
+        else {
+            return false;
+        };
+        let initial_silence = transcript_segment.is_empty() && draft.is_empty() && live_draft.is_empty();
+        if client_revision != accepted_preview_revision.saturating_add(1)
+            || (draft.is_empty() && !initial_silence)
+        {
+            return false;
+        }
+        if !transcript_segment.is_empty() {
+            if !live_preview.is_empty() {
+                live_preview.push(' ');
+            }
+            live_preview.push_str(transcript_segment);
+        }
+        *live_draft = draft.to_string();
+        *accepted_preview_revision = client_revision;
+        let memo = self.active_memo_mut();
+        if memo.transcript != draft {
+            memo.transcript = draft.to_string();
+            memo.source_revision = memo.source_revision.saturating_add(1);
+            memo.updated_at = now;
+        }
+        true
+    }
+
     /// Applies the latest trailing-window preview transcript returned by `/v1/memos/preview`.
+    /// Kept for the plain-transcript preview used by offline fixture tests.
     pub fn set_live_preview_transcript(&mut self, text: &str, now: u64) -> bool {
         let trimmed = text.trim();
         let RecordingState::Recording { live_preview, .. } = &mut self.recording else {
@@ -1726,8 +1805,9 @@ impl WorkspaceState {
             RecordingState::Recording {
                 prior_transcript,
                 live_preview,
+                live_draft,
                 ..
-            } => Some((prior_transcript, live_preview)),
+            } => Some((prior_transcript, if live_draft.is_empty() { live_preview } else { live_draft })),
             RecordingState::Idle => None,
         }
     }
@@ -3276,9 +3356,33 @@ mod tests {
         assert!(ws.set_live_preview_transcript("First pass refined", 102));
         assert_eq!(ws.active_memo().transcript, "First pass refined");
 
+        // A formatted preview is what the person sees while recording. It retains raw
+        // segments separately and refuses a replayed or out-of-order response.
+        assert!(ws.set_live_preview_result(
+            "Buy milk.",
+            "- [ ] Buy milk.",
+            1,
+            103,
+        ));
+        assert_eq!(ws.active_memo().transcript, "- [ ] Buy milk.");
+        assert_eq!(ws.live_preview_draft(), "- [ ] Buy milk.");
+        assert!(!ws.set_live_preview_result(
+            "Actually buy tea.",
+            "- [ ] Buy tea.",
+            1,
+            104,
+        ));
+        assert!(ws.set_live_preview_result(
+            "Actually buy tea.",
+            "- [ ] Buy tea.",
+            2,
+            105,
+        ));
+        assert_eq!(ws.active_memo().transcript, "- [ ] Buy tea.");
+
         let (prior, preview) = ws.finish_remote_recording_capture().expect("capture state");
         assert_eq!(prior, "");
-        assert_eq!(preview, "First pass refined");
+        assert_eq!(preview, "- [ ] Buy tea.");
         assert!(!ws.is_recording());
 
         // Audio upload lock blocks both new recordings and Rewrite (RewriteBlocker::UploadingAudio).

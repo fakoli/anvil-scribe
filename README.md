@@ -45,7 +45,8 @@
 ## Highlights
 
 - **Offline by default:** Both the desktop app and MemoMind plugin launch offline with zero background network calls. Connecting to your server over HTTPS (or loopback `http://127.0.0.1`) is strictly opt-in.
-- **Record first, rewrite later:** Raw audio and transcripts are stored first and never overwritten. Each rewrite appends a new tab in the Notebook using any of the 8 built-in profiles (`Email`, `Technical doc`, `Clean note`, `Message`, `Meeting minutes`, `Task list`, `Say it better`, `Summary`) or your own custom profiles.
+- **Live dictation:** Before recording, choose **Task list** or enter your own formatting instructions. Speak a task, then correct it out loud. Watch the **Live draft** update as you speak. Stop to save the audio and transcript with the formatted draft in the Notebook.
+- **Rewrite a saved memo:** Raw audio and transcripts are stored first and never overwritten. Each rewrite appends a new tab in the Notebook using any of the 8 built-in profiles (`Email`, `Technical doc`, `Clean note`, `Message`, `Meeting minutes`, `Task list`, `Say it better`, `Summary`) or your own custom profiles.
 - **Provenance firewall:** Smart-glasses memos carry an immutable `excluded_device_terms` non-training policy and the memo directory carries a `.evaluation-excluded` marker.
 - **Serving-engine agnostic routing:** The bundled real-time router maps explicit route aliases to any OpenAI-compatible `/v1/audio/transcriptions` and `/v1/chat/completions` engine with zero hidden fallback or model substitution.
 - **Desktop features:** Native macOS vibrancy, menu bar & keyboard shortcuts (`⌘↵` Rewrite, `⌘⇧C` Copy, `⌘N` New memo, `⌘R` Record/Stop, `⌘I` Import audio, `⌘1`/`⌘2`/`⌘3` Tabs, `⌘,` Settings), opt-in `cpal` capture, and OS Keychain token storage.

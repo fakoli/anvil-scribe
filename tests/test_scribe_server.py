@@ -240,6 +240,61 @@ class ScribeServerTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_native_wav_live_draft_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = service.ScribeConfig(
+                router_url="http://127.0.0.1:8000", router_key="fixture",
+                allowed_logins=frozenset(), data_dir=pathlib.Path(tmp) / "memos",
+                client_token="fixture-client", listen_port=0,
+                targets={"local": service.Target(label="Local", model="test-model", default=True)},
+            )
+            wav = service.wav_header(32000) + bytes(32000)
+            def transcribe(audio):
+                self.assertEqual(service.wav_to_wav(audio), wav)
+                return "Move the call to Friday."
+            def rewrite(prompt, model, text):
+                self.assertIn("Tuesday", text)
+                self.assertIn("Friday", text)
+                return "- [ ] Call Friday", model
+            server = service.make_server(config, transcribe=transcribe, rewrite=rewrite)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            port = server.server_address[1]
+            headers = {"Authorization": "Bearer fixture-client"}
+            fields = {"audio": ("segment.wav", wav), "profile": b"tasks",
+                      "priorDraft": b"- [ ] Call Tuesday", "clientRevision": b"2"}
+            content_type, body = _multipart(fields)
+            status, _, preview = _request(port, "POST", "/v1/memos/preview",
+                                          headers={**headers, "Content-Type": content_type}, body=body)
+            self.assertEqual(status, 200, preview)
+            self.assertEqual(preview["draft"], "- [ ] Call Friday")
+            self.assertEqual(preview["clientRevision"], 2)
+            self.assertFalse(list(config.data_dir.glob("*.wav")))
+            content_type, body = _multipart({"audio": ("recording.wav", wav), "origin": b"desktop_mic"})
+            status, _, memo = _request(port, "POST", "/v1/memos",
+                                       headers={**headers, "Content-Type": content_type}, body=body)
+            self.assertEqual(status, 200, memo)
+            path = "/v1/memos/" + memo["id"]
+            self.assertEqual(memo["rawTranscript"], "Move the call to Friday.")
+            payload = {"profile": "tasks", "draft": preview["draft"], "clientRevision": 2,
+                       "expectedRevision": memo["transcriptRevision"]}
+            save_headers = {**headers, "Content-Type": "application/json", "Idempotency-Key": "live-2"}
+            def save(data):
+                return _request(port, "POST", path + "/live-draft", headers=save_headers,
+                                body=json.dumps(data).encode())
+            status, _, saved = save(payload)
+            self.assertEqual(status, 200, saved)
+            self.assertEqual(saved["output"]["text"], preview["draft"])
+            self.assertEqual(save(payload)[2]["output"]["id"], saved["output"]["id"])
+            self.assertEqual(save({**payload, "draft": "Different draft"})[0], 409)
+            _, _, stored = _request(port, "GET", path, headers=headers)
+            self.assertEqual(stored["rawTranscript"], memo["rawTranscript"])
+            self.assertEqual(len(stored["outputs"]), 1)
+            self.assertEqual(_request(port, "DELETE", path, headers=headers)[0], 204)
+            self.assertFalse(list(config.data_dir.glob("*.wav")))
+
     def test_end_to_end_scribe_to_router_to_openai_upstreams_and_edge_cases(self):
         seen_upstream = []
 

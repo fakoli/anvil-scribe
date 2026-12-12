@@ -29,7 +29,7 @@ Commit dates carry your time zone. To leave it out, commit with `TZ=UTC`.
    ```
    Tests use fictional text and synthetic fixtures only; no live service, microphone or network.
 3. Open a pull request. The `public-boundary` job and the Rust checks must pass; `main` requires `public-boundary`.
-4. Get an independent review of the change, including a check against [PUBLIC_BOUNDARY.md](PUBLIC_BOUNDARY.md). Pull request titles and descriptions are not scanned, so keep private material out of them too.
+4. For a change the owner has authorized for delivery, an independent Anvil Review can approve the outgoing patch and serve as the merge review. Validate the case with `anvil-review validate`, match its repository and full head SHA to the branch, and record the latest completed `Approve` verdict and case ID. Review each new head. Check the staged PR text and attachments against [PUBLIC_BOUNDARY.md](PUBLIC_BOUNDARY.md) before pushing. Required checks, branch protections and any explicitly requested human review still apply.
 
 A new top-level file, tool or file type under `src/`, `server/`, `memomind/`, `deploy/`, `docs/` or `tests/` must first be added to the layout allowlist in `tools/check_public_boundary.py`. Land that in its own pull request, then add the file in the next one; `main`'s scanner checks every pull request.
 

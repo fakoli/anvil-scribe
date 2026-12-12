@@ -7,14 +7,15 @@ All `/v1/memos*` endpoints require either `Authorization: Bearer <SCRIBE_CLIENT_
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/healthz` | Unauthenticated liveness probe (`{"ok": true}`) |
-| `POST` | `/v1/memos/preview` | Multipart Ogg Opus live preview transcription (stores nothing) |
-| `POST` | `/v1/memos` | Multipart Ogg Opus audio upload (`audio`, `durationMs`, `origin`) **or** JSON text memo (`{"transcript": "...", "origin": "desktop_typed"}`) |
+| `POST` | `/v1/memos/preview` | Transcribe a multipart audio segment. Include a profile to request a revised live draft. Previews create no memo. |
+| `POST` | `/v1/memos` | Multipart Ogg Opus or 16 kHz mono PCM16 WAV audio upload (`audio`, `durationMs`, `origin`) **or** JSON text memo (`{"transcript": "...", "origin": "desktop_typed"}`) |
 | `GET` | `/v1/memos?limit=50&before=<id>` | Paginated memo history (newest first) |
 | `GET` | `/v1/memos/<id>` | Fetch one memo with transcript and all generated rewrite outputs |
 | `PATCH` | `/v1/memos/<id>/transcript` | Update editable transcript with optimistic concurrency (`expectedRevision`); `origin`, `trainingPolicy`, and `rawTranscript` are immutable |
 | `DELETE` | `/v1/memos/<id>` | Delete a memo, its audio file, and its job receipts |
 | `POST` | `/v1/memos/<id>/process` | Rewrite memo with `profile`, optional `target`, optional `steering`, optional `expectedRevision`, and optional `Idempotency-Key` header |
 | `GET` | `/v1/memos/<id>/jobs/<key>` | Inspect an idempotent rewrite job receipt |
+| `POST` | `/v1/memos/<id>/live-draft` | Save the client’s completed live draft alongside the recorded memo |
 | `DELETE` | `/v1/memos/<id>/outputs/<outputId>` | Delete a single generated Notebook output |
 | `GET` | `/v1/memos/profiles` | List all 8 built-in profiles and custom profiles |
 | `POST` | `/v1/memos/profiles` | Create a custom profile (`label`, `prompt`, optional `description`, optional `target`) |
@@ -22,6 +23,16 @@ All `/v1/memos*` endpoints require either `Authorization: Bearer <SCRIBE_CLIENT_
 | `PATCH` | `/v1/memos/profiles/<id>/target` | Set or clear the default model target for any built-in or custom profile |
 | `DELETE` | `/v1/memos/profiles/<id>` | Delete a custom profile |
 | `GET` | `/v1/memos/targets` | List configured rewrite model targets |
+
+### Formatted dictation while recording
+
+Send successive, non-overlapping phrases to `POST /v1/memos/preview` as multipart form data. Supply `audio`, `profile`, and optionally `target` and `steering`. Include the last accepted `priorDraft` and an increasing integer `clientRevision`. The response contains the new segment's literal `transcript`, the complete revised `draft`, and the echoed revision. A plain audio preview returns the transcript alone.
+
+Keep one request in flight per recording. Advance the audio cursor only after accepting the matching response. Silence preserves the previous draft. The selected model's context limit applies to the prompt, previous draft and new phrase. A failed preview leaves the client responsible for the segment.
+
+Size the memo upload limit for the recording duration you allow. A minute of native WAV takes 1.92 MB. A full 15 minutes needs 28.8 MB plus the multipart envelope.
+
+When recording ends, finish the outstanding audio, upload the complete recording, and post the final `draft`, `profile`, `clientRevision` and the memo’s `expectedRevision` to `/v1/memos/<id>/live-draft` with an `Idempotency-Key`. Include any selected `target` and `steering`. The output records its client-preview origin and the raw transcript stays available.
 
 ## Real-Time Capability Router (`:8000`)
 

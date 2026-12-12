@@ -34,6 +34,15 @@ pub const MAX_IMPORT_BYTES: usize = 25 * 1024 * 1024;
 /// Minimum captured samples before sending a live preview clip (~0.5 seconds).
 const MIN_PREVIEW_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 2;
 
+/// A disjoint piece of a live capture that is ready for one preview request.
+/// `end_sample` becomes the caller's next cursor only after the server accepts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LivePreviewChunk {
+    pub wav: Vec<u8>,
+    pub end_sample: usize,
+    pub silent: bool,
+}
+
 /// Content-free error taxonomy for native audio capture and file import.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioError {
@@ -122,6 +131,27 @@ pub fn encode_pcm16_wav(samples_16k_mono: &[i16]) -> Vec<u8> {
         out.extend_from_slice(&sample.to_le_bytes());
     }
     out
+}
+
+/// Re-encodes the unaccepted tail from a PCM16 WAV frozen at Stop.
+pub fn preview_chunk_from_pcm16_wav(wav: &[u8], accepted_sample: usize) -> Option<LivePreviewChunk> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" || &wav[36..40] != b"data" {
+        return None;
+    }
+    let samples = &wav[44..wav.len() - (wav.len() - 44) % 2];
+    let start = accepted_sample.saturating_mul(2).min(samples.len());
+    if start == samples.len() {
+        return None;
+    }
+    let tail: Vec<i16> = samples[start..]
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Some(LivePreviewChunk {
+        silent: tail.iter().all(|sample| sample.unsigned_abs() <= 64),
+        wav: encode_pcm16_wav(&tail),
+        end_sample: samples.len() / 2,
+    })
 }
 
 /// Mixes interleaved multi-channel `f32` samples down to mono and linearly resamples to
@@ -424,6 +454,30 @@ pub struct LiveMicCapture {
 }
 
 impl LiveMicCapture {
+    /// Creates a capture backed by injected PCM for the private UI acceptance harness.
+    #[cfg(feature = "test-support")]
+    pub fn from_pcm16_for_test(samples: Vec<i16>) -> Self {
+        Self {
+            stream: None,
+            state: Arc::new(Mutex::new(CaptureState {
+                samples,
+                capped: false,
+                levels: [0.20, 0.20, 0.20, 0.20],
+                stream_error: None,
+            })),
+        }
+    }
+
+    /// Appends paced PCM to an injected private-harness capture.
+    #[cfg(feature = "test-support")]
+    pub fn append_pcm16_for_test(&self, samples: &[i16]) {
+        if let Ok(mut state) = self.state.lock() {
+            let available = MAX_RECORDING_SAMPLES.saturating_sub(state.samples.len());
+            state.samples.extend_from_slice(&samples[..samples.len().min(available)]);
+            state.capped = state.samples.len() == MAX_RECORDING_SAMPLES;
+        }
+    }
+
     /// Opens the system default microphone and starts capturing 16 kHz mono PCM16 audio.
     pub fn start() -> Result<Self, AudioError> {
         let host = cpal::default_host();
@@ -562,17 +616,50 @@ impl LiveMicCapture {
         self.state.lock().ok().and_then(|mut g| g.stream_error.take())
     }
 
-    /// Encodes the trailing `max_seconds` of captured audio as a 16 kHz mono WAV clip
-    /// for live `/v1/memos/preview` polling, returning `None` if fewer than 0.5 seconds
-    /// have been captured so far.
-    pub fn trailing_preview_wav(&self, max_seconds: usize) -> Option<Vec<u8>> {
+    /// Returns the next disjoint preview piece after `accepted_sample`.
+    ///
+    /// It waits for an observed pause after at least one second of audio so words are usually
+    /// not split. Continuous speech is bounded to twelve seconds and may be cut there.
+    pub fn next_preview_chunk(&self, accepted_sample: usize) -> Option<LivePreviewChunk> {
         let guard = self.state.lock().ok()?;
-        if guard.samples.len() < MIN_PREVIEW_SAMPLES {
+        let start = accepted_sample.min(guard.samples.len());
+        if guard.samples.len().saturating_sub(start) < MIN_PREVIEW_SAMPLES {
             return None;
         }
-        let max_samples = max_seconds.max(1).saturating_mul(TARGET_SAMPLE_RATE as usize);
-        let start = guard.samples.len().saturating_sub(max_samples);
-        Some(encode_pcm16_wav(&guard.samples[start..]))
+        let min_end = start + TARGET_SAMPLE_RATE as usize;
+        let hard_end = start + 12 * TARGET_SAMPLE_RATE as usize;
+        let search_end = hard_end.min(guard.samples.len());
+        let silence_samples = (TARGET_SAMPLE_RATE as usize * 3) / 10;
+        // Digital silence only. A low threshold avoids dropping quiet spoken words.
+        let threshold = 64i16;
+        let mut run = 0usize;
+        let mut end_after_pause = None;
+        for index in min_end..search_end {
+            if guard.samples[index].unsigned_abs() <= threshold as u16 {
+                run += 1;
+            } else {
+                if run >= silence_samples {
+                    // Keep the complete pause with the preceding phrase. The next phrase starts
+                    // at `index`, which means a spoken correction remains wholly in one chunk.
+                    end_after_pause = Some(index);
+                }
+                run = 0;
+            }
+        }
+        let has_voice = guard.samples[start..search_end]
+            .iter()
+            .any(|sample| sample.unsigned_abs() > threshold as u16);
+        let end_sample = end_after_pause
+            .or_else(|| (run >= silence_samples).then_some(search_end))
+            .or_else(|| (guard.samples.len() >= hard_end).then_some(hard_end))?;
+        if end_sample <= start {
+            return None;
+        }
+        Some(LivePreviewChunk {
+            wav: encode_pcm16_wav(&guard.samples[start..end_sample]),
+            end_sample,
+            silent: !has_voice,
+        })
     }
 
     /// Stops capture immediately, releases the audio device, and returns the full
@@ -747,6 +834,33 @@ mod tests {
         st.zero_and_clear();
         assert!(st.samples.is_empty());
         assert!(!st.capped);
+    }
+
+    #[test]
+    fn preview_chunks_are_disjoint_and_prefer_a_pause_boundary() {
+        let capture = LiveMicCapture {
+            stream: None,
+            state: Arc::new(Mutex::new(CaptureState::new())),
+        };
+        let mut state = capture.state.lock().expect("capture state");
+        state.samples.extend(std::iter::repeat_n(2_000i16, 16_000));
+        state.samples.extend(std::iter::repeat_n(0i16, 4_800));
+        state.samples.extend(std::iter::repeat_n(2_000i16, 16_000));
+        state.samples.extend(std::iter::repeat_n(0i16, 4_800));
+        state.samples.extend(std::iter::repeat_n(2_000i16, 1_000));
+        drop(state);
+
+        let first = capture.next_preview_chunk(0).expect("first chunk");
+        assert_eq!(first.end_sample, 41_600);
+        assert!(capture.next_preview_chunk(first.end_sample).is_none());
+    }
+
+    #[test]
+    fn frozen_wav_tail_uses_the_unaccepted_cursor() {
+        let wav = encode_pcm16_wav(&[100i16, 200, 300, 400]);
+        let tail = preview_chunk_from_pcm16_wav(&wav, 2).expect("tail");
+        assert_eq!(tail.end_sample, 4);
+        assert_eq!(tail.wav, encode_pcm16_wav(&[300i16, 400]));
     }
 
     #[cfg(unix)]
