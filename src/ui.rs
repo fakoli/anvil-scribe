@@ -833,12 +833,8 @@ impl AnvilScribeApp {
         let memo = self.workspace.active_memo();
         let transcript = memo.transcript.clone();
         let steering = memo.steering.clone();
-        let transcript_read_only = self.workspace.is_recording() || self.workspace.audio_upload_in_flight;
         self.transcript_input
-            .update(cx, |ti, cx| {
-                ti.set_text(transcript, cx);
-                ti.set_read_only(transcript_read_only, cx);
-            });
+            .update(cx, |ti, cx| ti.set_text(transcript, cx));
         self.steering_input
             .update(cx, |ti, cx| ti.set_text(steering, cx));
     }
@@ -885,7 +881,7 @@ impl AnvilScribeApp {
         }
         let rec_color = self.theme().bad;
         self.transcript_input
-            .update(cx, |ti, cx| { ti.set_border_override(Some(rec_color), cx); ti.set_read_only(true, cx); });
+            .update(cx, |ti, cx| ti.set_border_override(Some(rec_color), cx));
         cx.notify();
 
         let session_gen = self.recording_session_gen.wrapping_add(1);
@@ -975,7 +971,7 @@ impl AnvilScribeApp {
         self.live_preview_revision = 0;
         let rec_color = self.theme().bad;
         self.transcript_input
-            .update(cx, |ti, cx| { ti.set_border_override(Some(rec_color), cx); ti.set_read_only(true, cx); });
+            .update(cx, |ti, cx| ti.set_border_override(Some(rec_color), cx));
         cx.notify();
 
         let rec_gen = self.recording_session_gen.wrapping_add(1);
@@ -1014,7 +1010,7 @@ impl AnvilScribeApp {
                                 stream_err.user_message().to_string(),
                             ));
                             this.transcript_input
-                                .update(cx, |ti, cx| { ti.set_border_override(None, cx); ti.set_read_only(false, cx); });
+                                .update(cx, |ti, cx| ti.set_border_override(None, cx));
                             this.sync_active_memo_to_inputs(cx);
                             cx.notify();
                             return (false, None);
@@ -1176,7 +1172,6 @@ impl AnvilScribeApp {
                     }
                     self.workspace.status_notice =
                         Some((StatusTone::Info, err.user_message().to_string()));
-                    self.transcript_input.update(cx, |ti, cx| ti.set_read_only(false, cx));
                     self.sync_active_memo_to_inputs(cx);
                     cx.notify();
                     return;
@@ -1417,9 +1412,6 @@ impl AnvilScribeApp {
                             this.sync_active_memo_to_inputs(cx);
                         }
                     }
-                    // Finalization is terminal for this take regardless of upload outcome.
-                    this.transcript_input
-                        .update(cx, |ti, cx| ti.set_read_only(false, cx));
                     cx.notify();
                 });
             })
@@ -1429,7 +1421,7 @@ impl AnvilScribeApp {
 
         if self.workspace.stop_recording(unix_now_ms()) {
             self.transcript_input
-                .update(cx, |ti, cx| { ti.set_border_override(None, cx); ti.set_read_only(false, cx); });
+                .update(cx, |ti, cx| ti.set_border_override(None, cx));
             self.sync_active_memo_to_inputs(cx);
             cx.notify();
         }
@@ -1446,7 +1438,7 @@ impl AnvilScribeApp {
         self.live_recording_format = None;
         if self.workspace.cancel_recording(unix_now_ms()) {
             self.transcript_input
-                .update(cx, |ti, cx| { ti.set_border_override(None, cx); ti.set_read_only(false, cx); });
+                .update(cx, |ti, cx| ti.set_border_override(None, cx));
             self.sync_active_memo_to_inputs(cx);
             cx.notify();
         }
@@ -7829,6 +7821,9 @@ impl AnvilScribeApp {
 
 impl Render for AnvilScribeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let recording_or_uploading = self.workspace.is_recording() || self.workspace.audio_upload_in_flight;
+        self.transcript_input
+            .update(cx, |input, cx| input.set_read_only(recording_or_uploading, cx));
         let t = self.theme();
 
         #[cfg(target_os = "macos")]
