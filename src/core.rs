@@ -128,7 +128,8 @@ impl RouteMode {
     pub fn format_model_identity(self, identity: &str) -> String {
         match self {
             Self::Fixture => format!("Model: {identity} (synthetic)"),
-            Self::Base | Self::Personalized | Self::ClientSubmittedLiveDraft => {
+            Self::ClientSubmittedLiveDraft => self.label().to_string(),
+            Self::Base | Self::Personalized => {
                 format!("Model: {identity}")
             }
         }
@@ -550,7 +551,11 @@ pub struct MemoOutput {
 impl MemoOutput {
     /// Compact notebook page tab label distinguishing profile + model target (e.g. `Email · llm.voice`).
     pub fn tab_label(&self) -> String {
-        format!("{} \u{00b7} {}", self.profile_label, self.target_model)
+        if self.mode == RouteMode::ClientSubmittedLiveDraft {
+            format!("{} \u{00b7} {}", self.profile_label, self.mode.label())
+        } else {
+            format!("{} \u{00b7} {}", self.profile_label, self.target_model)
+        }
     }
 }
 
@@ -749,6 +754,16 @@ pub struct UnresolvedJob {
     pub steering: String,
     pub source_revision: u64,
     pub steering_revision: u64,
+    /// Present only for a live-draft commit, which is reconciled by idempotent replay
+    /// rather than the normal asynchronous rewrite-job endpoint.
+    pub live_draft_request: Option<LiveDraftCommit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveDraftCommit {
+    pub draft: String,
+    pub expected_memo_revision: u64,
+    pub client_revision: u64,
 }
 
 /// Live voice recording and streaming transcript preview state.
@@ -3184,6 +3199,7 @@ mod tests {
                 steering: String::new(),
                 source_revision: 3,
                 steering_revision: 0,
+                live_draft_request: None,
             },
         );
         assert_eq!(ws.rewrite_blocker(), Some(RewriteBlocker::UnresolvedOutcome));
@@ -3231,6 +3247,7 @@ mod tests {
                 steering: String::new(),
                 source_revision: 3,
                 steering_revision: 0,
+                live_draft_request: None,
             },
         );
         assert!(!ws.unresolved_jobs.is_empty());
@@ -3286,6 +3303,7 @@ mod tests {
             model: "llm.voice".into(),
             mode: "base".into(),
             source: String::new(),
+            idempotency_key: String::new(),
             steering: String::new(),
             text: "v4 final polished".into(),
             source_revision: 1, // server starts at revision 1!

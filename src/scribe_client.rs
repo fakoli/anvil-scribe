@@ -75,6 +75,8 @@ pub enum ScribeError {
     TimedOut,
     UnknownOutcome,
     InvalidResponse,
+    /// The server durably stored the recording but could not transcribe it.
+    StoredMemo(String),
 }
 
 impl ScribeError {
@@ -101,6 +103,7 @@ impl ScribeError {
             Self::InvalidResponse => {
                 "The Anvil Scribe server returned a malformed or oversized response."
             }
+            Self::StoredMemo(_) => "Recording was saved without a transcript.",
         }
     }
 }
@@ -286,6 +289,8 @@ pub struct RemoteOutput {
     /// client-held preview state, not generated from the final uploaded memo.
     #[serde(default)]
     pub source: String,
+    #[serde(default, rename = "idempotencyKey", alias = "idempotency_key")]
+    pub idempotency_key: String,
     #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub steering: String,
     pub text: String,
@@ -1269,13 +1274,26 @@ impl ScribeClient {
             &[("durationMs", &duration_str), ("origin", origin_str)],
         )?;
         let url = self.endpoint(&["v1", "memos"])?;
-        self.send_json(
-            self.process_client
-                .post(url)
-                .header(CONTENT_TYPE, header_ct)
-                .body(body),
-            false,
-        )
+        let response = self.attach_auth(self.process_client.post(url).header(CONTENT_TYPE, header_ct).body(body))
+            .send().map_err(|error| Self::map_transport_err(error, false))?;
+        if matches!(response.status(), StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE) {
+            #[derive(Deserialize)] struct Stored { id: String }
+            let body = Self::read_bounded_body(response, false)?;
+            if let Ok(stored) = serde_json::from_slice::<Stored>(&body) {
+                if !stored.id.is_empty()
+                    && !stored.id.contains('/')
+                    && !stored.id.contains('\\')
+                    && stored.id != "."
+                    && stored.id != ".."
+                {
+                    return Err(ScribeError::StoredMemo(stored.id));
+                }
+            }
+            return Err(ScribeError::Unavailable);
+        }
+        Self::map_status(response.status(), false)?;
+        let bytes = Self::read_bounded_body(response, false)?;
+        serde_json::from_slice(&bytes).map_err(|_| ScribeError::InvalidResponse)
     }
 }
 
@@ -2025,6 +2043,32 @@ mod tests {
             Err(ScribeError::BadRequest)
         );
 
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn stored_upload_failure_exposes_only_a_valid_recovery_memo_id() {
+        let wav = crate::audio::encode_pcm16_wav(&[120i16, -120]);
+        let (base_url, handle) = spawn_mock_server(1, |request, stream| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.target, "/v1/memos");
+            write_http_response(stream, "502 Bad Gateway", r#"{"id":"stored-memo-1"}"#);
+        });
+        let client = ScribeClient::new(&base_url, None).expect("client");
+        assert_eq!(
+            client.upload_audio_memo("recording.wav", "audio/wav", &wav, 1, MemoOrigin::DesktopMic),
+            Err(ScribeError::StoredMemo("stored-memo-1".to_string()))
+        );
+        handle.join().unwrap();
+
+        let (base_url, handle) = spawn_mock_server(1, |_, stream| {
+            write_http_response(stream, "503 Service Unavailable", r#"{"id":"not/a-memo"}"#);
+        });
+        let client = ScribeClient::new(&base_url, None).expect("client");
+        assert_eq!(
+            client.upload_audio_memo("recording.wav", "audio/wav", &wav, 1, MemoOrigin::DesktopMic),
+            Err(ScribeError::Unavailable)
+        );
         handle.join().unwrap();
     }
 }

@@ -29,7 +29,7 @@ use crate::audio::{AudioError, LiveMicCapture, inspect_audio_file, preview_chunk
 use crate::core::{
     ConnectionMode, DEFAULT_SCALE_INDEX, FIXTURE_IDENTITY, FIXTURE_LIMITS, FREEFORM_PROFILE_ID,
     MemoOrigin, ModelTarget, ProfileInput, RemoteConnectionStatus, RewriteBlocker, RouteMode,
-    ScribeProfile, StatusTone, TEXT_SCALES, TargetInput, UnresolvedJob, WorkspaceState,
+    LiveDraftCommit, ScribeProfile, StatusTone, TEXT_SCALES, TargetInput, UnresolvedJob, WorkspaceState,
     compose_rewrite_steering,
     format_bytes, format_relative_time, validate_credential_ref,
 };
@@ -253,9 +253,11 @@ pub struct AnvilScribeApp {
     recording_session_gen: u64,
     live_mic: Option<LiveMicCapture>,
     live_preview_in_flight: bool,
-    live_preview_completion: Option<Arc<(Mutex<bool>, Condvar)>>,
+    live_preview_completion: Option<Arc<(Mutex<Option<(Result<crate::scribe_client::LivePreview, ScribeError>, usize)>>, Condvar)>>,
     live_preview_cursor_samples: usize,
     live_preview_revision: u64,
+    /// Immutable formatting contract for the active microphone take.
+    live_recording_format: Option<(String, String, String)>,
     #[cfg(feature = "test-support")]
     rendered_live_preview_revision: Cell<u64>,
     #[cfg(feature = "test-support")]
@@ -580,6 +582,7 @@ impl AnvilScribeApp {
             live_preview_completion: None,
             live_preview_cursor_samples: 0,
             live_preview_revision: 0,
+            live_recording_format: None,
             #[cfg(feature = "test-support")]
             rendered_live_preview_revision: Cell::new(0),
             #[cfg(feature = "test-support")]
@@ -957,6 +960,11 @@ impl AnvilScribeApp {
             return;
         }
         self.live_mic = Some(capture);
+        self.live_recording_format = Some((
+            self.workspace.active_memo().selected_profile_id.clone(),
+            self.workspace.compose_target_id.clone(),
+            self.workspace.active_memo().steering.clone(),
+        ));
         self.live_preview_in_flight = false;
         self.live_preview_completion = None;
         self.live_preview_cursor_samples = 0;
@@ -992,6 +1000,7 @@ impl AnvilScribeApp {
                             if let Some(cap) = this.live_mic.take() {
                                 cap.cancel();
                             }
+                            this.live_recording_format = None;
                             this.recording_session_gen =
                                 this.recording_session_gen.wrapping_add(1);
                             this.live_preview_in_flight = false;
@@ -1022,14 +1031,17 @@ impl AnvilScribeApp {
                                 None
                             } else if chunk.is_some() {
                                 this.live_preview_in_flight = true;
-                                this.live_preview_completion = Some(Arc::new((Mutex::new(false), Condvar::new())));
+                                this.live_preview_completion = Some(Arc::new((Mutex::new(None), Condvar::new())));
                                 chunk.map(|chunk| {
-                                let memo = this.workspace.active_memo();
+                                let (profile_id, target_id, steering) = this
+                                    .live_recording_format
+                                    .clone()
+                                    .expect("active live recording has frozen formatting");
                                 (
                                     chunk,
-                                    memo.selected_profile_id.clone(),
-                                    this.workspace.compose_target_id.clone(),
-                                    memo.steering.clone(),
+                                    profile_id,
+                                    target_id,
+                                    steering,
                                     this.workspace.live_preview_draft(),
                                     this.live_preview_revision.saturating_add(1),
                                 )
@@ -1076,8 +1088,8 @@ impl AnvilScribeApp {
                             .await;
                         if let Some(completion) = completion {
                             let (done, wake) = &*completion;
-                            if let Ok(mut done) = done.lock() {
-                                *done = true;
+                            if let Ok(mut completed) = done.lock() {
+                                *completed = Some((res.clone(), chunk.end_sample));
                                 wake.notify_all();
                             }
                         }
@@ -1145,9 +1157,10 @@ impl AnvilScribeApp {
             self.transcript_input
                 .update(cx, |ti, cx| ti.set_border_override(None, cx));
             let recording_memo_id = self.workspace.active_memo_id.clone();
-            let selected_profile_id = self.workspace.active_memo().selected_profile_id.clone();
-            let selected_target_id = self.workspace.compose_target_id.clone();
-            let selected_steering = self.workspace.active_memo().steering.clone();
+            let (selected_profile_id, selected_target_id, selected_steering) = self
+                .live_recording_format
+                .take()
+                .expect("active live recording has frozen formatting");
             let prior_and_preview = self.workspace.finish_remote_recording_capture();
 
             let (wav_bytes, duration_ms) = match captured {
@@ -1164,8 +1177,6 @@ impl AnvilScribeApp {
                     return;
                 }
             };
-            let final_chunk = preview_chunk_from_pcm16_wav(&wav_bytes, accepted_sample);
-
             let Some((client, remote_gen)) = self.active_remote_client() else {
                 if let Some((prior, _preview)) = prior_and_preview {
                     self.workspace
@@ -1192,61 +1203,57 @@ impl AnvilScribeApp {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        let preview_finished = preview_completion.is_none_or(|completion| {
+                        let accepted_in_flight = preview_completion.and_then(|completion| {
                             let (done, wake) = &*completion;
-                            let Ok(done) = done.lock() else { return false; };
+                            let Ok(done) = done.lock() else { return None; };
                             let Ok((done, _)) = wake.wait_timeout_while(
                                 done,
                                 // Match the bounded preview client timeout. Stopping must not
                                 // discard an otherwise valid slow live rewrite.
                                 Duration::from_secs(60),
-                                |done| !*done,
-                            ) else { return false; };
-                            *done
+                                |done| done.is_none(),
+                            ) else { return None; };
+                            done.clone()
                         });
-                        let final_preview = if !preview_finished {
-                            Err(ScribeError::TimedOut)
-                        } else { match final_chunk.filter(|chunk| !chunk.silent) {
+                        let (tail_cursor, prior_draft, accepted_revision) = match accepted_in_flight {
+                            Some((Ok(preview), end_sample)) if preview.client_revision == accepted_revision.saturating_add(1) => (end_sample, preview.draft, preview.client_revision),
+                            _ => (accepted_sample, draft_for_request.clone(), accepted_revision),
+                        };
+                        let final_chunk = preview_chunk_from_pcm16_wav(&wav_bytes, tail_cursor);
+                        let final_preview = match final_chunk.filter(|chunk| !chunk.silent) {
                             Some(chunk) => {
-                                let mut preview = client.preview_audio(
+                                let preview = client.preview_audio(
                                     "final-preview.wav", "audio/wav", &chunk.preview_wav,
                                     &profile_for_request, &target_for_request, &steering_for_request,
-                                    &draft_for_request, accepted_revision.saturating_add(1),
+                                    &prior_draft, accepted_revision.saturating_add(1),
                                 );
-                                for _ in 0..3 {
-                                    if !matches!(preview, Err(ScribeError::Conflict)) {
-                                        break;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(250));
-                                    preview = client.preview_audio(
-                                        "final-preview.wav", "audio/wav", &chunk.preview_wav,
-                                        &profile_for_request, &target_for_request, &steering_for_request,
-                                        &draft_for_request, accepted_revision.saturating_add(1),
-                                    );
-                                }
                                 preview.map(|preview| (preview.draft, preview.client_revision))
                             }
-                            None => Ok((draft_for_request.clone(), accepted_revision)),
-                        }};
+                            None => Ok((prior_draft.clone(), accepted_revision)),
+                        };
                         let (draft, draft_revision, tail_error) = match final_preview {
                             Ok((draft, revision)) => (draft, revision, None),
-                            Err(error) => (draft_for_request, accepted_revision, Some(error)),
+                            Err(error) => (prior_draft, accepted_revision, Some(error)),
                         };
-                        let memo = client.upload_audio_memo(
+                        let memo = match client.upload_audio_memo(
                             "recording.wav",
                             "audio/wav",
                             &wav_bytes,
                             duration_ms,
                             MemoOrigin::DesktopMic,
-                        )?;
-                        let save_result = if tail_error.is_none()
+                        ) {
+                            Ok(memo) => memo,
+                            Err(ScribeError::StoredMemo(memo_id)) => client.get_memo(&memo_id)?,
+                            Err(error) => return Err(error),
+                        };
+                        let live_draft_key = (tail_error.is_none()
                             && !draft.trim().is_empty()
-                            && draft_revision > 0
-                        {
+                            && draft_revision > 0)
+                            .then(|| uuid::Uuid::new_v4().to_string());
+                        let save_result = if let Some(idempotency_key) = live_draft_key.as_deref() {
                             // The service may commit before its response reaches us. Retry the
                             // exact request under one retained idempotency key, then refetch the
                             // memo before calling its outcome unknown.
-                            let idempotency_key = uuid::Uuid::new_v4().to_string();
                             let save_once = || client.save_live_draft(
                                 &memo.id,
                                 &profile_for_request,
@@ -1255,7 +1262,7 @@ impl AnvilScribeApp {
                                 &draft,
                                 memo.revision,
                                 draft_revision,
-                                &idempotency_key,
+                                idempotency_key,
                             );
                             match save_once() {
                                 Ok(output) => Ok(Some(output)),
@@ -1265,10 +1272,7 @@ impl AnvilScribeApp {
                                         Err(ScribeError::UnknownOutcome | ScribeError::TimedOut) => {
                                             let recovered = client.get_memo(&memo.id).ok().and_then(|fresh| {
                                                 fresh.outputs.into_iter().rev().find(|output| {
-                                                    output.source == "client_submitted_live_draft"
-                                                        && output.text == draft
-                                                        && output.profile_id == profile_for_request
-                                                        && output.target_id == target_for_request
+                                                    output.idempotency_key == idempotency_key
                                                 })
                                             });
                                             recovered.map(Some).ok_or(ScribeError::UnknownOutcome)
@@ -1281,7 +1285,7 @@ impl AnvilScribeApp {
                         } else {
                             Ok(None)
                         };
-                        Ok::<_, ScribeError>((memo, save_result, tail_error))
+                        Ok::<_, ScribeError>((memo, save_result, tail_error, live_draft_key, draft, draft_revision))
                     })
                     .await;
                 let _ = weak.update(cx, |this, cx| {
@@ -1290,7 +1294,8 @@ impl AnvilScribeApp {
                     }
                     this.workspace.audio_upload_in_flight = false;
                     match res {
-                        Ok((remote_memo, saved_draft, tail_error)) => {
+                        Ok((remote_memo, saved_draft, tail_error, live_draft_key, draft, draft_revision)) => {
+                            let raw_transcript_unavailable = remote_memo.raw_transcript.is_none();
                             let remote_id = remote_memo.id.clone();
                             let remote_revision = remote_memo.revision;
                             this.workspace.complete_remote_recording_memo(
@@ -1335,8 +1340,10 @@ impl AnvilScribeApp {
                                     unix_now_ms(),
                                 );
                                 this.workspace.status_notice = Some((
-                                    StatusTone::Success,
-                                    "Recording saved with its live draft.".to_string(),
+                                    if raw_transcript_unavailable { StatusTone::Warning } else { StatusTone::Success },
+                                    if raw_transcript_unavailable {
+                                        "Recording and live draft saved; raw transcript is unavailable.".to_string()
+                                    } else { "Recording saved with its live draft.".to_string() },
                                 ));
                             } else if let Some(error) = tail_error {
                                 this.workspace.status_notice = Some((
@@ -1347,6 +1354,35 @@ impl AnvilScribeApp {
                                     ),
                                 ));
                             } else if let Err(error) = saved_draft {
+                                if matches!(error, ScribeError::UnknownOutcome)
+                                    && let Some(idempotency_key) = live_draft_key
+                                {
+                                    let target = this.workspace.find_target(&selected_target_id)
+                                        .unwrap_or_else(|| this.workspace.default_target());
+                                    this.workspace.mark_job_unresolved(
+                                        None,
+                                        UnresolvedJob {
+                                            memo_id: remote_id.clone(),
+                                            remote_memo_id: remote_id.clone(),
+                                            idempotency_key,
+                                            profile_id: selected_profile_id.clone(),
+                                            profile_label: this.workspace.find_profile(&selected_profile_id)
+                                                .map(|profile| profile.label)
+                                                .unwrap_or_else(|| "Live draft".to_string()),
+                                            target_id: selected_target_id.clone(),
+                                            target_label: target.label,
+                                            target_model: target.model,
+                                            steering: selected_steering.clone(),
+                                            source_revision: remote_revision,
+                                            steering_revision: draft_revision,
+                                            live_draft_request: Some(LiveDraftCommit {
+                                                draft: draft.clone(),
+                                                expected_memo_revision: remote_revision,
+                                                client_revision: draft_revision,
+                                            }),
+                                        },
+                                    );
+                                }
                                 let description = if matches!(error, ScribeError::UnknownOutcome) {
                                     "Recording saved. Live-draft outcome is unknown; Sync the memo before retrying."
                                 } else {
@@ -1399,6 +1435,7 @@ impl AnvilScribeApp {
         if let Some(capture) = self.live_mic.take() {
             capture.cancel();
         }
+        self.live_recording_format = None;
         if self.workspace.cancel_recording(unix_now_ms()) {
             self.transcript_input
                 .update(cx, |ti, cx| ti.set_border_override(None, cx));
@@ -2122,6 +2159,7 @@ impl AnvilScribeApp {
                                 steering: pending.user_steering,
                                 source_revision: source_rev,
                                 steering_revision: steering_rev,
+                                live_draft_request: None,
                             },
                         );
                         if from_history {
@@ -2179,6 +2217,40 @@ impl AnvilScribeApp {
         };
         self.reconciling_memo_id = Some(memo_id.clone());
         cx.notify();
+
+        if let Some(live) = job.live_draft_request.clone() {
+            let retry_job = job.clone();
+            cx.spawn(async move |weak, cx| {
+                let request_job = retry_job.clone();
+                let result = cx.background_executor().spawn(async move {
+                    let fresh = client.get_memo(&request_job.remote_memo_id)?;
+                    if let Some(output) = fresh.outputs.into_iter().find(|output| output.idempotency_key == request_job.idempotency_key) {
+                        return Ok::<_, ScribeError>(output);
+                    }
+                    client.save_live_draft(&request_job.remote_memo_id, &request_job.profile_id,
+                        &request_job.target_id, &request_job.steering, &live.draft,
+                        fresh.revision, live.client_revision, &request_job.idempotency_key)
+                }).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.remote_session_gen != session_gen { return; }
+                    this.reconciling_memo_id = None;
+                    match result {
+                        Ok(output) => {
+                            let out = output.into_memo_output(&retry_job.profile_id, &retry_job.profile_label,
+                                &retry_job.target_id, &retry_job.target_label, &retry_job.target_model,
+                                retry_job.source_revision, retry_job.steering_revision, true);
+                            this.workspace.record_remote_output(None, &memo_id, out,
+                                Some(retry_job.remote_memo_id.clone()), None, unix_now_ms());
+                            this.workspace.clear_unresolved_job(&memo_id);
+                            this.workspace.status_notice = Some((StatusTone::Success, "Reconciled and saved live draft.".to_string()));
+                        }
+                        Err(error) => this.workspace.status_notice = Some((StatusTone::Warning, error.user_message().to_string())),
+                    }
+                    cx.notify();
+                });
+            }).detach();
+            return;
+        }
 
         let job_for_task = job.clone();
         cx.spawn(async move |weak, cx| {
