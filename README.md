@@ -9,7 +9,7 @@
 [![Source checks](https://github.com/fakoli/anvil-scribe/actions/workflows/checks.yml/badge.svg)](https://github.com/fakoli/anvil-scribe/actions/workflows/checks.yml)
 [![Docs](https://github.com/fakoli/anvil-scribe/actions/workflows/docs.yml/badge.svg)](https://github.com/fakoli/anvil-scribe/actions/workflows/docs.yml)
 [![Docs Site](https://img.shields.io/badge/docs-fakoli.github.io%2Fanvil--scribe-b89a65?logo=materialformkdocs&logoColor=white)](https://fakoli.github.io/anvil-scribe/)
-[![License: All Rights Reserved](https://img.shields.io/badge/license-All%20Rights%20Reserved-444444.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/desktop-Rust%20%2B%20gpui-dea584?logo=rust&logoColor=white)](Cargo.toml)
 [![Python 3.11+](https://img.shields.io/badge/server-Python%203.11%2B%20stdlib-3776ab?logo=python&logoColor=white)](server/pyproject.toml)
 [![MemoMind One](https://img.shields.io/badge/MemoMind%20One-v0.7.0-111111)](memomind/manifest.json)
@@ -106,3 +106,9 @@ SCRIBE_ROUTER_CONFIG=~/.config/anvil-scribe/router.toml \
 ```
 
 See [docs/deployment.md](docs/deployment.md) for TLS (Caddy), Tailscale Serve, and Anvil Serving router integration.
+
+## License
+
+[MIT](LICENSE). Third-party software, model weights, datasets and services keep
+their own terms. This repository distributes no model weights and no private
+corpus.
